@@ -1,0 +1,112 @@
+# DEVELOPMENT configuration only. Not a production deployment.
+# Only the backend and frontend publish ports, bound to loopback. db and merchant-hub stay private.
+# Services in the `tools` profile run on demand (`docker compose run --rm <name> ...`) and are not
+# started by `docker compose up`. Only they receive PostgreSQL administrator credentials.
+name: warden
+
+x-warden-runtime-env: &warden-runtime-env
+  APP_ENV: ${APP_ENV:?set APP_ENV in .env}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DOCS_ENABLED: ${DOCS_ENABLED:-false}
+  POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+  POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST in .env}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  MERCHANTHUB_BASE_URL: ${MERCHANTHUB_BASE_URL:?set MERCHANTHUB_BASE_URL in .env}
+
+x-merchanthub-db-env: &merchanthub-db-env
+  POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST in .env}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  MERCHANTHUB_DB_USER: ${MERCHANTHUB_DB_USER:?set MERCHANTHUB_DB_USER in .env}
+  MERCHANTHUB_DB_PASSWORD: ${MERCHANTHUB_DB_PASSWORD:?set MERCHANTHUB_DB_PASSWORD in .env}
+  MERCHANTHUB_SERVICE_CREDENTIAL: ${MERCHANTHUB_SERVICE_CREDENTIAL:?set MERCHANTHUB_SERVICE_CREDENTIAL in .env}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      # The container's superuser is the administrator role.
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:?set POSTGRES_ADMIN_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - warden-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [private]
+
+  backend:
+    build: ./backend
+    environment: *warden-runtime-env
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [private]
+
+  merchant-hub:
+    build: ./demo/merchant_hub
+    environment:
+      <<: *merchanthub-db-env
+      MERCHANTHUB_DB_NAME: ${MERCHANTHUB_DB_NAME:?set MERCHANTHUB_DB_NAME in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [private]
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_PROXY_TARGET: http://backend:8000
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:5173:5173"
+    networks: [private]
+
+  # ---- on-demand tools (profile: tools) ----
+  backend-tools:
+    profiles: [tools]
+    build: ./backend
+    environment:
+      <<: *warden-runtime-env
+      POSTGRES_ADMIN_USER: ${POSTGRES_ADMIN_USER:?set POSTGRES_ADMIN_USER in .env}
+      POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD in .env}
+      MERCHANTHUB_DB_NAME: ${MERCHANTHUB_DB_NAME:?set MERCHANTHUB_DB_NAME in .env}
+      MERCHANTHUB_DB_USER: ${MERCHANTHUB_DB_USER:?set MERCHANTHUB_DB_USER in .env}
+      MERCHANTHUB_DB_PASSWORD: ${MERCHANTHUB_DB_PASSWORD:?set MERCHANTHUB_DB_PASSWORD in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [private]
+
+  merchant-hub-test:
+    profiles: [tools]
+    build:
+      context: ./demo/merchant_hub
+      args:
+        WITH_DEV: "true"
+    environment:
+      <<: *merchanthub-db-env
+      MERCHANTHUB_DB_NAME: merchanthub_test
+    command: ["pytest"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [private]
+
+volumes:
+  warden-db:
+
+networks:
+  private: {}

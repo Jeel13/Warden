@@ -1,0 +1,68 @@
+"""MerchantHub settings. Fails fast on missing, blank, placeholder or short secrets, without printing values."""
+
+from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL
+
+PLACEHOLDERS = frozenset({"password", "changeme", "secret", "postgres", "admin", "test", "example"})
+MIN_CREDENTIAL_LENGTH = 32
+
+
+class ConfigurationError(RuntimeError):
+    pass
+
+
+def is_placeholder(value: str) -> bool:
+    v = value.strip().lower()
+    return v in PLACEHOLDERS or "changeme" in v.replace("_", "").replace("-", "")
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore", case_sensitive=False)
+
+    log_level: str = "INFO"
+    postgres_host: str = Field(min_length=1)
+    postgres_port: int = Field(default=5432, ge=1, le=65535)
+    merchanthub_db_name: str = Field(min_length=1)
+    merchanthub_db_user: str = Field(min_length=1)
+    merchanthub_db_password: SecretStr
+    merchanthub_service_credential: SecretStr
+
+    @field_validator("merchanthub_db_password")
+    @classmethod
+    def _db_password(cls, v: SecretStr) -> SecretStr:
+        if not v.get_secret_value().strip() or is_placeholder(v.get_secret_value()):
+            raise ValueError("must be set and must not be a placeholder value")
+        return v
+
+    @field_validator("merchanthub_service_credential")
+    @classmethod
+    def _credential(cls, v: SecretStr) -> SecretStr:
+        raw = v.get_secret_value()
+        if is_placeholder(raw):
+            raise ValueError("must not be a placeholder value")
+        if len(raw) < MIN_CREDENTIAL_LENGTH:
+            raise ValueError(f"must be at least {MIN_CREDENTIAL_LENGTH} characters")
+        return v
+
+    @property
+    def database_url(self) -> URL:
+        return URL.create(
+            "postgresql+psycopg",
+            username=self.merchanthub_db_user,
+            password=self.merchanthub_db_password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.merchanthub_db_name,
+        )
+
+
+def load_settings() -> Settings:
+    try:
+        return Settings()  # type: ignore[call-arg]
+    except ValidationError as exc:
+        problems = []
+        for e in exc.errors(include_input=False, include_url=False, include_context=False):
+            location = ".".join(str(p) for p in e["loc"]).upper() or "SETTINGS"
+            problems.append(f"{location}: " + str(e["msg"]).removeprefix("Value error, "))
+        raise ConfigurationError("Invalid configuration: " + "; ".join(problems)) from None

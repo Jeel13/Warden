@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit.service import AuditContext, audit
 from app.services.registry import RegistryService
 from app.services.schemas import EndpointCreate, ServiceCreate
 
@@ -52,6 +53,7 @@ class SeedReport:
 async def seed_merchanthub(session: AsyncSession, organization_id: uuid.UUID, origin: str) -> SeedReport:
     """Create missing records. Never modifies an existing record: differences are reported as drift."""
     report = SeedReport()
+    system = AuditContext("system")
     registry = RegistryService(session, organization_id, origin)
 
     service = await registry.get_service_by_slug(SERVICE_SLUG)
@@ -59,6 +61,8 @@ async def seed_merchanthub(session: AsyncSession, organization_id: uuid.UUID, or
         service = await registry.create_service(ServiceCreate(
             name="MerchantHub", slug=SERVICE_SLUG, upstream_base_url=origin, auth_config=AUTH, timeout_ms=5000))
         report.created.append(f"service {SERVICE_SLUG}")
+        await audit.record(session, system, organization_id=organization_id, event_type="registry.service_created",
+                           target_type="service", target_id=service.id, metadata={"slug": SERVICE_SLUG})
     elif service.upstream_base_url != registry._allowed_origin or service.auth_config != AUTH:
         report.drift.append(f"service {SERVICE_SLUG}")
     else:
@@ -69,8 +73,11 @@ async def seed_merchanthub(session: AsyncSession, organization_id: uuid.UUID, or
         data = EndpointCreate(**definition)
         row = existing.get(data.operation_id)
         if row is None:
-            await registry.create_endpoint(service.id, data)
+            endpoint = await registry.create_endpoint(service.id, data)
             report.created.append(f"endpoint {data.operation_id}")
+            await audit.record(session, system, organization_id=organization_id, event_type="registry.endpoint_created",
+                               target_type="endpoint", target_id=endpoint.id,
+                               metadata={"service_id": str(service.id), "operation_id": data.operation_id})
             continue
         expected = (
             data.method.value, data.path_template, data.risk_level.value,

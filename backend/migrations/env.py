@@ -7,6 +7,8 @@ from app.core.config import load_settings
 from app.core.database import Base
 from app.organizations import models  # noqa: F401  (registers tables on Base.metadata)
 from app.services import models as service_models  # noqa: F401
+from app.audit import models as audit_models  # noqa: F401
+from app.identity import models as identity_models  # noqa: F401
 
 target_metadata = Base.metadata
 

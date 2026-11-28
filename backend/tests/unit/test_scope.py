@@ -8,10 +8,21 @@ from app.core.config import load_settings
 from app.main import create_app
 
 FOUNDATION_ROUTES = {("/health/live", "GET"), ("/health/ready", "GET")}
-# Routes explicitly approved by later specifications. Specification 02 adds none: the registry
-# management API is a service layer only, and its routers are written in Specification 03 behind
-# administrator authentication. Add a route here only when its specification approves it.
-APPROVED_ROUTES: set[tuple[str, str]] = set()
+# Routes explicitly approved by specifications. Add a route here only when its specification approves it.
+# Specification 03: administrator authentication, agent identities and credentials, registry management.
+APPROVED_ROUTES: set[tuple[str, str]] = {
+    ("/api/v1/auth/login", "POST"), ("/api/v1/auth/logout", "POST"), ("/api/v1/auth/me", "GET"),
+    ("/api/v1/agents", "POST"), ("/api/v1/agents", "GET"), ("/api/v1/agents/{agent_id}", "GET"),
+    ("/api/v1/agents/{agent_id}/suspend", "POST"), ("/api/v1/agents/{agent_id}/reactivate", "POST"),
+    ("/api/v1/agents/{agent_id}/revoke", "POST"),
+    ("/api/v1/agents/{agent_id}/credentials", "POST"), ("/api/v1/agents/{agent_id}/credentials", "GET"),
+    ("/api/v1/agents/{agent_id}/credentials/{credential_id}/revoke", "POST"),
+    ("/api/v1/services", "POST"), ("/api/v1/services", "GET"),
+    ("/api/v1/services/{service_id}", "GET"), ("/api/v1/services/{service_id}", "PATCH"),
+    ("/api/v1/services/{service_id}/endpoints", "POST"), ("/api/v1/services/{service_id}/endpoints", "GET"),
+    ("/api/v1/services/{service_id}/endpoints/{endpoint_id}", "GET"),
+    ("/api/v1/services/{service_id}/endpoints/{endpoint_id}", "PATCH"),
+}
 DOC_ROUTES = {("/docs", "GET"), ("/docs/oauth2-redirect", "GET"), ("/redoc", "GET"), ("/openapi.json", "GET")}
 
 
@@ -53,21 +64,22 @@ def test_docs_routes_appear_only_when_enabled(set_env):
         ("GET", "/gateway/merchanthub/orders/1"),
         ("POST", "/gateway/merchanthub/orders/1/refund"),
         ("GET", "/api/v1/organizations"),
-        ("POST", "/api/v1/agents"),
-        ("POST", "/api/v1/tokens"),
         ("POST", "/api/v1/admin/login"),
+        ("POST", "/api/v1/tokens"),
         ("POST", "/api/v1/consent"),
         ("POST", "/api/v1/reset"),
-        ("GET", "/api/v1/services"),
-        ("POST", "/api/v1/services"),
-        ("GET", "/api/v1/services/00000000-0000-0000-0000-000000000000"),
-        ("PATCH", "/api/v1/services/00000000-0000-0000-0000-000000000000"),
-        ("POST", "/api/v1/services/00000000-0000-0000-0000-000000000000/endpoints"),
-        ("GET", "/api/v1/services/00000000-0000-0000-0000-000000000000/endpoints"),
-        ("PATCH", "/api/v1/services/00000000-0000-0000-0000-000000000000/endpoints/00000000-0000-0000-0000-000000000000"),
+        ("GET", "/api/v1/policies"),
         ("POST", "/api/v1/policies"),
         ("POST", "/api/v1/approvals"),
-        ("POST", "/api/v1/agents"),
+        ("GET", "/api/v1/audit"),
+        ("GET", "/api/v1/audit-events"),
+        ("POST", "/api/v1/delegations"),
+        ("POST", "/api/v1/tasks"),
+        ("POST", "/api/v1/agents/00000000-0000-0000-0000-000000000000/tokens"),
+        ("POST", "/api/v1/register"),
+        ("POST", "/api/v1/auth/register"),
+        ("POST", "/api/v1/auth/reset-password"),
+        ("GET", "/internal/context/orders/1"),
         ("POST", "/internal/reset"),
         ("GET", "/"),
     ],
@@ -81,6 +93,13 @@ async def test_future_endpoints_return_404_envelope(set_env, method, path):
 
 
 def test_no_later_specification_route_prefix_is_mounted(set_env):
-    forbidden = ("/gateway", "/api", "/internal", "/admin", "/reset", "/seed")
+    forbidden = ("/gateway", "/internal", "/admin", "/reset", "/seed")
     paths = {path for path, _ in route_set(build(set_env, DOCS_ENABLED="true"))}
     assert not [p for p in paths if p.startswith(forbidden)]
+
+
+def test_approved_routes_never_offer_hard_deletes_or_public_management(set_env):
+    routes = route_set(build(set_env))
+    assert not [r for r in routes if r[1] in ("DELETE", "PUT")]
+    first_segments = {path.split("/")[3] for path, _ in routes if path.startswith("/api/v1/")}
+    assert first_segments == {"auth", "agents", "services"}

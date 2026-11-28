@@ -64,7 +64,8 @@ def test_production_rejects_docs_enabled(set_env):
 
 
 def test_valid_production_settings(set_env):
-    set_env(APP_ENV="production", POSTGRES_PASSWORD="a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7")
+    set_env(APP_ENV="production", POSTGRES_PASSWORD="a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7",
+            ADMIN_ALLOWED_ORIGINS="https://admin.example")
     assert load_settings().app_env is AppEnv.PRODUCTION
 
 

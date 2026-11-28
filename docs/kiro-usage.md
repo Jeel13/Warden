@@ -106,3 +106,56 @@ This file records actual Kiro-assisted work. It is written from what was done in
 - Warden-to-MerchantHub calls do not exist yet, so context retrieval and forwarding are untested end to end.
 - Performance and long-running behavior of the concurrency tests beyond one run each (20 parallel refunds, 10 same-key requests, one cross-order key race, one concurrent registration race).
 - Browser rendering of the frontend.
+
+## Identity and credential management specification (03-agent-identity)
+
+### Process
+1. Kiro reviewed the steering documents, the three completed specifications and the repository, then wrote requirements, design and tasks for Specification 03 and implemented tasks 1 to 10 in order, running tests after each. The project owner had pre-approved routine decisions.
+
+### Decisions
+- **Session token and CSRF:** session tokens are `wds_` plus 256 random bits, stored only as SHA-256. The CSRF token is derived (`SHA-256("warden-csrf:" + session token)`) rather than stored, so a database read reveals neither. It is returned by login and `me` and kept in memory by the frontend.
+- **Origin policy:** state-changing requests and login require exactly one `Origin` header equal to an allowlisted origin. A missing `Origin` is rejected. No CORS headers exist, so the Vite proxy stays the integration path.
+- **Rate limiter:** in-process, keyed by (address, username) and address, bounded to 10 000 keys. Trade-offs are documented in the README.
+- **Administrator provisioning:** a separate `admin-provision` service (profile `tools`) holds `ADMIN_USERNAME` and `ADMIN_PASSWORD`. It does not hold PostgreSQL administrator credentials. The password is not given to the backend.
+- **Audit:** `audit_events.organization_id` is nullable only for `auth.login_failed` (enforced by a check constraint), so a failed login for an unknown username has no organization. The failed-login event is written in its own transaction. Every other mutation and its event share one transaction (explicit `transaction()` context per request, not dependency teardown).
+- **Registry routes:** the management schema accepts only `enabled` and `risk_level` for endpoint updates, so `resource_context` and `request_schema` cannot change after registration. `RegistryService` itself is unchanged.
+- **Agent revocation** also revokes all of the agent's credentials in the same transaction.
+- **Credential TTL:** default 24 hours, maximum 7 days, hard bound 30 days. Production requires https origins, which changed two foundation unit tests (they now set `ADMIN_ALLOWED_ORIGINS`).
+- **Seed** records `registry.*` creation events with actor `system`.
+- **Local `.env`** was extended by appending keys only. A generated administrator password was written to `.env` (mode 600) and was never printed.
+- **Dependency:** `argon2-cffi` (pins: argon2-cffi 25.1.0, argon2-cffi-bindings 26.2.0, cffi 2.1.1, pycparser 3.12).
+
+### Defects found by verification
+- A service method named `list` shadowed the builtin inside the class body and broke the annotation `list[Credential]` at import time. Renamed to `list_agents`.
+- The limiter reported `Retry-After` one second too high. Fixed with `math.ceil`.
+- Two foundation unit tests built a production configuration with the default http origins and failed after the new https rule. Test environments were updated.
+- A test helper used an async generator where a list was needed, and two CSRF tests kept the client's default `Origin`. Corrected.
+- The frontend container ran a stale bundle until the image was rebuilt. Detected from an unchanged bundle hash.
+- The end-to-end check created an "Inventory Scout" agent in the development database. Its agent and credential rows were deleted with SQL so the name stays free. Its audit events remain.
+
+### Validation results (actual, 2026-11-28)
+| Check | Result |
+|---|---|
+| Warden backend (258 unit + 127 integration), `backend-tools` | 385 passed |
+| Warden unit tests in the normal `backend` service | 258 passed |
+| MerchantHub | 91 passed |
+| Frontend type check and build | passed |
+| Migrations 0003 and 0004 on the development database | head is `0004` |
+| Migration downgrade 0004 to 0002 to 0001, then upgrade | passed (integration test) |
+| `provision-admin` twice | `created`, then `unchanged` |
+| Seed after migration | 9 unchanged, 0 drift |
+| `ADMIN_USERNAME` or `ADMIN_PASSWORD` present in running backend, merchant-hub, frontend | 0 |
+| Through the Vite dev server (port 5173): `me` before login | 401 |
+| Bad login | 401 `invalid_credentials` |
+| Login | 200, cookie flags `HttpOnly`, `SameSite`, `Path`, `Max-Age` |
+| Create agent without Origin, without CSRF token | 403 `csrf_failed` each |
+| Create agent, issue credential, list credentials, revoke | 201, 201 (`wda_`, 47 characters, `Cache-Control: no-store`), listing has 7 safe keys and no token, 200 |
+| Logout, then `me` | 204, then 401 |
+| Ports after rebuild | backend and frontend on 127.0.0.1 only |
+
+### Not verified
+- Browser behavior of the login form (cookie handling, form states). Only type check, build and an HTTP sequence through the proxy were run.
+- Production cookie behavior (`__Host-` name, `Secure`) end to end. It is covered by a unit test of the attributes, not by a production deployment.
+- Concurrent lifecycle transitions beyond the row lock design (no race test was written).
+- Login timing equalization is by design (one Argon2 verification per attempt), not measured.
+- Behavior with several Uvicorn workers (the limiter is per process).

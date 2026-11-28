@@ -10,6 +10,10 @@ from app.core.errors import install_error_handlers
 from app.core.health import router as health_router
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
+from app.identity.ratelimit import LoginRateLimiter
+from app.services.router import router as registry_router
+from app.identity.router_agents import router as agents_router
+from app.identity.router_auth import router as auth_router
 
 
 def create_app(settings: Settings | None = None, engine: AsyncEngine | None = None) -> FastAPI:
@@ -36,8 +40,12 @@ def create_app(settings: Settings | None = None, engine: AsyncEngine | None = No
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = create_session_factory(engine)
+    app.state.login_limiter = LoginRateLimiter()
 
     install_error_handlers(app)
     app.include_router(health_router)
+    app.include_router(auth_router)
+    app.include_router(agents_router)
+    app.include_router(registry_router)
     app.add_middleware(RequestContextMiddleware)
     return app

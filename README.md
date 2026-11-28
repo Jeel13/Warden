@@ -2,7 +2,7 @@
 
 Warden is an authorization gateway that lets external AI agents call a SaaS provider's existing REST APIs with constrained, revocable permissions. MerchantHub is a fictional demo upstream.
 
-**Status: foundation, service registry and the MerchantHub demo upstream.** The Compose setup here is a **development environment**, not a production deployment configuration.
+**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication and agent credentials.** The Compose setup here is a **development environment**, not a production deployment configuration.
 
 ## Requirements
 Docker with Compose v2. Nothing else is needed on the host. No paid services and no LLM.
@@ -20,6 +20,7 @@ docker compose run --rm backend alembic upgrade head                            
 docker compose run --rm merchant-hub python -m merchant_hub.cli init-schema        # 5. MerchantHub schema
 docker compose run --rm backend python -m app.cli seed                             # 6. demo organization + MerchantHub registry
 docker compose run --rm merchant-hub python -m merchant_hub.cli seed               # 7. MerchantHub demo data
+docker compose run --rm admin-provision python -m app.cli provision-admin          # 8. administrator account (ADMIN_USERNAME / ADMIN_PASSWORD from .env)
 ```
 Every step is idempotent. Migrations and seeds never run automatically. Until step 2 has run, `/health/ready` returns 503 because the Warden runtime role does not exist yet.
 
@@ -36,7 +37,8 @@ Neither runtime role is a superuser, and neither can connect to the other's data
 Changing `POSTGRES_*` variables does not change credentials inside an initialized volume, so the old superuser becomes the admin role and the runtime roles are created by provisioning:
 1. In `.env`, set `POSTGRES_ADMIN_USER` and `POSTGRES_ADMIN_PASSWORD` to the old `POSTGRES_USER` and `POSTGRES_PASSWORD` values.
 2. Set `POSTGRES_USER=warden_app` and a new generated `POSTGRES_PASSWORD`. Add `MERCHANTHUB_DB_NAME`, `MERCHANTHUB_DB_USER`, `MERCHANTHUB_DB_PASSWORD`, `MERCHANTHUB_BASE_URL` and `MERCHANTHUB_SERVICE_CREDENTIAL` (see `.env.example`). Keep unrelated values.
-3. Run steps 1 to 7 above. Existing data is preserved.
+3. For Specification 03, add `ADMIN_USERNAME`, `ADMIN_PASSWORD` (12 to 128 characters), `ADMIN_ALLOWED_ORIGINS` and the two `AGENT_CREDENTIAL_*` values (defaults exist for all but the first two).
+4. Run steps 1 to 8 above. Existing data is preserved.
 
 ## Ports
 | Service | Reachable from | Address |
@@ -68,6 +70,33 @@ See `.env.example` for every variable. `APP_ENV` is `development`, `test` or `pr
 
 **Documented exception.** MerchantHub creates its schema with `init-schema` (create-if-missing, never alters tables) instead of Alembic, because it is a demonstration service. Warden uses Alembic.
 
+## Administrator and agent identity
+**Administrator.** One account for the demo organization, created by `provision-admin` in the on-demand `admin-provision` service. `ADMIN_USERNAME` and `ADMIN_PASSWORD` (12 to 128 characters, not a placeholder) are read only there: the backend, MerchantHub and frontend never receive them. Running it again with the same password changes nothing. A different password exits 3 without changing the account. `--update-password` replaces the hash and revokes active sessions. Passwords are hashed with Argon2id and never stored, logged or returned.
+
+**Login.** `POST /api/v1/auth/login` sets an HttpOnly, `SameSite=Strict` cookie (`warden_session`; `__Host-warden_session` with `Secure` in production). The token is 256 bits of randomness, only its SHA-256 hash is stored, and sessions last eight hours. `GET /api/v1/auth/me` returns the administrator, organization and CSRF token. `POST /api/v1/auth/logout` revokes the session server-side. Failed logins return one generic response.
+
+**CSRF and origin.** Every state-changing request (and login) must send an `Origin` header exactly matching `ADMIN_ALLOWED_ORIGINS` (default `http://127.0.0.1:5173,http://localhost:5173`; https only in production). Authenticated ones must also send `X-CSRF-Token` (returned by login and `me`, derived from the session, never stored). A missing `Origin` is rejected, so scripts must send one. Browsers send it automatically. No CORS headers are added: the frontend reaches the API through the same-origin Vite proxy.
+
+```sh
+# example: sign in and register an agent from a script
+curl -s -c jar -H 'Origin: http://127.0.0.1:5173' -H 'Content-Type: application/json' \
+  -d '{"username":"<ADMIN_USERNAME>","password":"<ADMIN_PASSWORD>"}' http://127.0.0.1:8000/api/v1/auth/login   # note csrf_token
+curl -s -b jar -H 'Origin: http://127.0.0.1:5173' -H 'X-CSRF-Token: <csrf_token>' -H 'Content-Type: application/json' \
+  -d '{"name":"Inventory Scout","agent_type":"independent"}' http://127.0.0.1:8000/api/v1/agents
+```
+
+**Login rate limiting.** 5 failed attempts per (client address, username) and 20 per address within 15 minutes, then 429 with `Retry-After`. It is in-process and bounded to 10 000 keys, so it resets on restart and applies per process. Behind the Vite proxy every browser shares one client address, so the address limit is shared. Counting the pair keeps a remote attacker from locking the administrator out from another address, but an address that fails repeatedly locks itself out for 15 minutes.
+
+**Agents.** `POST/GET /api/v1/agents`, `GET /api/v1/agents/{id}`, and `POST .../suspend|reactivate|revoke`. New agents are `active`. Suspension is reversible. Revocation is terminal and revokes the agent's credentials. There is no delete.
+
+**Credentials.** `POST /api/v1/agents/{id}/credentials` returns the token (`wda_` + 256 bits) once. Only its SHA-256 hash is stored. Lifetime defaults to 24 hours (`AGENT_CREDENTIAL_DEFAULT_TTL_SECONDS`) and is capped by `AGENT_CREDENTIAL_MAX_TTL_SECONDS` (default 7 days, hard limit 30). `GET .../credentials` lists safe metadata (`status` is `active`, `expired` or `revoked`). `POST .../credentials/{id}/revoke` revokes one. Revocation, expiry and suspension are read from the database on every authentication, with no cache.
+
+**Authenticator.** `app/identity/authenticator.py` provides `authenticate_agent()` and the `agent_principal` dependency, returning an immutable `AgentPrincipal` (organization, agent, credential, agent type). It authenticates identity only: a delegated agent's credential carries no customer authority. Administrator session tokens and agent credentials are distinct tokens in distinct tables arriving through different channels, and neither works as the other. No route uses the dependency yet. The gateway specification will.
+
+**Registry management.** The eight routes under `/api/v1/services` are mounted and require an administrator session. The organization comes only from the session. `resource_context` and `request_schema` can be set when an endpoint is registered but cannot be changed afterwards, because that needs auditing and dependent-policy validation that do not exist yet.
+
+**Audit.** `audit_events` records login success and failure, logout, administrator provisioning, agent and credential lifecycle, and registry changes (including seed creations). Mutations and their events commit together. Failed-login events are written in their own transaction and carry no submitted values. There is no audit query API yet. The log is append-only through the application interface only. It is not tamper-proof: the application's database role can modify the table.
+
 ## Tests
 Rebuild after code changes (`docker compose build`). Images copy the source and do not bind-mount it.
 ```sh
@@ -93,11 +122,13 @@ Integration tests refuse to run unless the database is `warden_test` (`APP_ENV=t
 Python dependencies are pinned in `backend/requirements.txt`, `backend/requirements-dev.txt` and `demo/merchant_hub/requirements*.txt`. The direct dependencies are listed in the `*.in` files. Node dependencies are locked in `frontend/package-lock.json` (install with `npm ci`).
 
 ## Current limitations
-- Warden exposes only `/health/live` and `/health/ready`. There is no gateway proxy, administrator authentication, agent, token, consent, policy, approval or registry management endpoint. Administrator authentication and the registry routers are Specification 03.
-- Registry changes are not audited yet (the audit table belongs to a later specification). The only mutation paths are the seed and tests. Changes to `resource_context` and `request_schema` alter what the gateway trusts and validates, so they must be audited and checked against dependent policies before any route can change them.
-- `request_schema` is stored and validated as a minimal subset, but not enforced until the gateway exists.
+- Mounted routes: health, administrator authentication, agent and credential management, registry management. There is no gateway proxy, agent-facing route, consent, policy, delegation, task or approval endpoint yet.
+- The frontend has only sign-in, sign-out and the status shell. There are no management pages.
+- Agent authentication failures are not audited yet (the gateway specification decides volume and context). Duplicate JSON keys are not rejected on administrator requests.
+- `request_schema` is stored and validated as a minimal subset, but not enforced until the gateway exists. `resource_context` and `request_schema` cannot be changed after endpoint registration.
 - The gateway must pass the raw, undecoded ASGI `raw_path` to the resolver, which rejects `%` and other unsafe characters. It must validate before any decoding or normalization, and must re-check the upstream origin at dispatch.
-- No MerchantHub reset command, no registry frontend pages, no OpenAPI import.
+- The login limiter is in-process and resets on restart.
+- No MerchantHub reset command, no OpenAPI import.
 - No CI/CD and no production deployment configuration. Images are development images that include test tooling.
 - Not production ready.
 

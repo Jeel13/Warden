@@ -49,6 +49,10 @@ class Settings(BaseSettings):
 
     merchanthub_base_url: str = Field(min_length=1)
 
+    admin_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    agent_credential_default_ttl_seconds: int = Field(default=86400, ge=60)
+    agent_credential_max_ttl_seconds: int = Field(default=604800, ge=60, le=2_592_000)
+
     @field_validator("postgres_user", "postgres_db", "postgres_host")
     @classmethod
     def _not_blank(cls, value: str) -> str:
@@ -63,6 +67,17 @@ class Settings(BaseSettings):
             return normalize_origin(value)
         except InvalidOrigin:
             raise ValueError("must be an http(s) origin without path, query or credentials") from None
+
+    @field_validator("admin_allowed_origins")
+    @classmethod
+    def _origins_valid(cls, value: str) -> str:
+        items = [item.strip() for item in value.split(",") if item.strip()]
+        if not items:
+            raise ValueError("must list at least one origin")
+        try:
+            return ",".join(normalize_origin(item) for item in items)
+        except InvalidOrigin:
+            raise ValueError("must be a comma-separated list of http(s) origins without wildcards") from None
 
     @field_validator("postgres_password")
     @classmethod
@@ -83,6 +98,12 @@ class Settings(BaseSettings):
         return level
 
     @model_validator(mode="after")
+    def _credential_ttl(self) -> "Settings":
+        if self.agent_credential_default_ttl_seconds > self.agent_credential_max_ttl_seconds:
+            raise ValueError("AGENT_CREDENTIAL_DEFAULT_TTL_SECONDS must not exceed the maximum")
+        return self
+
+    @model_validator(mode="after")
     def _production_rules(self) -> "Settings":
         if self.app_env is AppEnv.PRODUCTION:
             if len(self.postgres_password.get_secret_value()) < PRODUCTION_MIN_PASSWORD_LENGTH:
@@ -92,7 +113,17 @@ class Settings(BaseSettings):
                 )
             if self.docs_enabled:
                 raise ValueError("DOCS_ENABLED must be false in production")
+            if any(not origin.startswith("https://") for origin in self.allowed_origins):
+                raise ValueError("ADMIN_ALLOWED_ORIGINS must use https in production")
         return self
+
+    @property
+    def allowed_origins(self) -> tuple[str, ...]:
+        return tuple(self.admin_allowed_origins.split(","))
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env is AppEnv.PRODUCTION
 
     @property
     def database_url(self) -> URL:

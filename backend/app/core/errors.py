@@ -15,8 +15,40 @@ MESSAGES = {
     "dependency_unavailable": "A required dependency is unavailable.",
     "internal_error": "Internal server error.",
     "http_error": "Request failed.",
+    "unauthorized": "Authentication required.",
+    "invalid_credentials": "Invalid credentials.",
+    "invalid_credential": "Invalid credential.",
+    "csrf_failed": "Request rejected.",
+    "rate_limited": "Too many attempts. Try again later.",
+    "conflict_slug": "A service with this slug already exists.",
+    "conflict_operation_id": "This operation ID already exists.",
+    "conflict_route": "This route already exists.",
+    "conflict_name": "This name is already in use.",
+    "invalid_transition": "This state change is not allowed.",
+    "agent_not_active": "The agent is not active.",
+    "ambiguous_route": "The route overlaps an existing route.",
+    "invalid_destination": "The upstream destination is not allowed.",
+    "invalid_auth_config": "The authentication configuration is not allowed.",
 }
 STATUS_CODES = {404: "not_found", 405: "method_not_allowed"}
+# Reason code to HTTP status for ApiError and registry errors.
+CODE_STATUS = {
+    "unauthorized": 401, "invalid_credentials": 401, "invalid_credential": 401,
+    "csrf_failed": 403, "not_found": 404, "rate_limited": 429, "validation_error": 422,
+    "conflict_slug": 409, "conflict_operation_id": 409, "conflict_route": 409, "conflict_name": 409,
+    "invalid_transition": 409, "agent_not_active": 409,
+    "ambiguous_route": 422, "invalid_destination": 422, "invalid_auth_config": 422,
+}
+
+
+class ApiError(Exception):
+    """A deliberate, client-visible failure with a stable reason code. Messages are fixed strings."""
+
+    def __init__(self, code: str, headers: dict[str, str] | None = None) -> None:
+        super().__init__(code)
+        self.code = code
+        self.status = CODE_STATUS[code]
+        self.headers = headers
 
 UNKNOWN_REQUEST_ID = "unknown"
 
@@ -44,6 +76,11 @@ async def _validation_handler(request: Request, exc: RequestValidationError) -> 
     return error_response(_request_id(request), 422, "validation_error")
 
 
+async def _api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+    return error_response(_request_id(request), exc.status, exc.code, headers=exc.headers)
+
+
 def install_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(ApiError, _api_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(RequestValidationError, _validation_handler)  # type: ignore[arg-type]

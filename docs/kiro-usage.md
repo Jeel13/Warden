@@ -476,3 +476,68 @@ Changes:
 | Development MerchantHub request log (excluding Compose health checks) before and after the full run | 71 and 71: the test suite sent it nothing |
 | Development MerchantHub data after the full run | all orders `refunded_cents` 0, 0 refunds |
 
+
+## Audit, dashboard and product experience (08-audit-and-dashboard)
+
+### Process
+1. **Survey.** Kiro read the steering documents, Specifications 01 to 07 and the repository: pipeline, recorder, audit, admin routers and the frontend.
+2. **Proxy experiment.** Before writing the specification, Kiro checked how Vite's proxy handles gateway paths, using a temporary `/gateway` proxy rule and a read-only Inventory Scout credential. The experiment was reverted and the credential revoked. The development MerchantHub data was unchanged (0 refunds).
+3. **Specification.** Kiro wrote requirements, design and tasks (revised estimate 7 to 9 hours, against the 4 to 5 hour target) and implemented tasks 1 to 13 in order, with tests after each.
+
+### Decisions
+- **Trace.** A bounded `api_requests.trace` (at most 12 fixed stage keys, a fixed status vocabulary) is recorded by the existing recorder at existing pipeline checkpoints. A failure marks the stage mapped from the reason code, or the stage in progress, and clears later recorded stages, except `not_applicable`. The display derives `not_reached` and `unknown`. No pass is ever inferred. The evaluator's decision logic is unchanged.
+- **Origin column.** `api_requests.origin` is backfilled from `approvals.execution_request_id`, so dashboards never count approval executions as agent submissions.
+- **Indexes.** Only two were added: `audit_events (organization_id, request_id)` and `(organization_id, target_id)`, for the inspector and audit links. The request and audit lists use the existing `(organization_id, created_at)` indexes.
+- **Reads.** The request list and audit list each load in one statement with outer joins (agent, credential purpose, service, both approval roles; actor names). Audit data is redacted again on read.
+- **Budget breakdown.** Computed from `budget_reservations`. `unknown` amounts are retained and never shown as available.
+- **Frontend libraries.** A small History API router and SVG charts. The only new runtime dependency is `lucide-react` 1.84.0. There is no router or UI-kit dependency.
+- **Gateway origin.** The gateway stays on the backend origin. The Vite middleware refuses ambiguous paths and answers `/gateway` itself.
+- **Browser stack.** Browser verification runs against a separate Compose project (`warden-browser`) with its own volume and ports. `playwright-core` 1.65.1 drives the host's Google Chrome. Nothing is downloaded and the development data is not used.
+
+### Defects found by verification
+- **Proxy normalization (pre-existing since Specification 01, security).** Vite's `/api` and `/health` proxy rules forwarded `/api/../gateway/...` and `/api/%2e%2e/gateway/...` to Warden after resolving the dot segments. Warden then saw a normal `/gateway/...` path, and its gateway answered (`invalid_credential` with a dummy token). The new middleware refuses such paths with 400 before the proxy. A 29-case raw-socket test checks that no such response carries Warden's `X-Request-ID`.
+- **Customer pages readable.** The customer pages inherited the new dark body text color. They now set their own light colors and `color-scheme`.
+- **Sidebar count.** The pending-approval count in the sidebar did not update after a decision on the same page. A decision now triggers a refresh, and the browser check covers it.
+- **Script defects.** The browser script had defects of its own: arguments in the wrong order, Node `fetch` normalizing `%2e%2e` client-side, and a heading wait that matched the edit page. They were fixed in the script, not the application.
+
+### Validation results (actual, 2026-11-29)
+| Check | Result |
+|---|---|
+| Warden backend (815 unit + 557 integration including the 29 frontend-origin cases), `backend-tools` | 1372 passed |
+| Warden unit tests in the normal `backend` service | 815 passed |
+| MerchantHub | 109 passed |
+| Trace recording (`test_trace_recording.py`, plus 3 delegated stage tests on the real hub) | 9 + 3 passed |
+| Dashboard aggregation (`test_dashboard_api.py`) | 5 passed. Covers 2 ALLOW, 1 DENY, 1 rejected and 1 REVIEW counted once, 1 approval execution counted separately, unknown and unrecorded outcomes, empty buckets, cross-organization isolation and 422s |
+| Explorer, inspector and audit (`test_explorer_api.py`) | 24 passed. Covers filters, pagination, approval linkage, unknown outcome shown as `possibly`, historical rows without a trace, 15 invalid-filter cases, redaction of legacy secret-looking keys, cross-organization isolation and authentication |
+| Budget breakdown and execution controls (real hub) | 3 passed (consumed 2500, unknown 1500, available 16000 of 20000) |
+| Frontend type check and production build | pass (338.7 kB JS, 98.1 kB gzip) |
+| Browser verification (real Chrome, isolated stack) | 32/32 |
+| Development migration | `0009 (head)`. 74 existing requests: 66 historical (trace null), 8 traced (smoke run) |
+| Development seed and Specification 05 smoke | unchanged, 10/10 |
+| Development MerchantHub after everything | all orders `refunded_cents` 0, 0 refunds |
+
+The browser run covered:
+- sign-in, wrong password, deep link, sidebar navigation, refresh and health indicators;
+- empty states;
+- agent registration, and credential issuance shown once, absent from the DOM, storage and URL afterwards, and revoked through confirmation;
+- customer consent in the browser;
+- a 7500 approval executed with a double click (one execution, sidebar count updated);
+- a 6000 approval rejected;
+- the inspector for the execution record (stages, consumed reservation, dispatch "sent") and for a denial (policy failed, "not dispatched");
+- origin filter, audit filters and event detail;
+- delegation budget (100.00 USD consumed) and the exhausted-task explanation;
+- policy edit to v2, a concurrent version conflict (draft kept, nothing overwritten) and a backend validation message;
+- endpoint read-only controls;
+- customer revocation on `/customer` (the delegated credential then gets 401);
+- loading state, error state with code and request ID, the not-found page;
+- the 390 px viewport (navigation drawer, no horizontal overflow);
+- session expiry (logout before navigation, and during use);
+- sign-out;
+- no secrets in the console and no page errors.
+
+Screenshots were kept in `/tmp/warden-browser-shots` (outside the repository).
+
+### Not verified
+- Browsers other than Google Chrome (headless). Screen readers were not tested; only accessible names and roles used by the script were.
+- The admin list APIs paginate at 100. The UI shows at most 100 agents, services, policies, delegations and tasks.
+- The production build is built but not served or deployed. The dashboard runs on the Vite dev server.

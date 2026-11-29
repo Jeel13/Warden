@@ -18,6 +18,8 @@ class AuditEvent(Base):
             "organization_id is not null or event_type = 'auth.login_failed'", name="ck_audit_org_required"
         ),
         Index("ix_audit_events_org_created", "organization_id", "created_at"),
+        Index("ix_audit_events_org_request", "organization_id", "request_id"),
+        Index("ix_audit_events_org_target", "organization_id", "target_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

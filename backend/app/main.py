@@ -20,6 +20,9 @@ from app.gateway.upstream import UpstreamClient
 from app.delegation.assertions import AssertionVerifier
 from app.delegation.identity_client import IdentityClient
 from app.approvals.router import router as approvals_router
+from app.dashboard.router import router as dashboard_router
+from app.gateway.router_admin import router as gateway_requests_router
+from app.audit.router import router as audit_router
 from app.delegation.router_admin import router as delegation_admin_router
 from app.delegation.router_agent import router as agent_control_router
 from app.delegation.router_customer import router as customer_router
@@ -79,6 +82,9 @@ def create_app(
     app.include_router(customer_router)
     app.include_router(delegation_admin_router)
     app.include_router(approvals_router)
+    app.include_router(dashboard_router)
+    app.include_router(gateway_requests_router)
+    app.include_router(audit_router)
     app.include_router(gateway_router)
     app.add_middleware(RequestContextMiddleware)
     return app

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.audit.service import AuditContext, audit
 from app.delegation.models import BudgetReservation, Delegation, TaskGrant
 from app.gateway.models import ApiRequest
+from app.gateway.trace import Trace
 from app.identity.authenticator import AgentPrincipal
 from app.identity.models import Agent, Credential
 from app.policies.domain import Decision, DecisionKind
@@ -69,6 +70,7 @@ class RequestRecorder:
         self.approval_id: uuid.UUID | None = None  # set when executing an approved request
         self.endpoint_id: uuid.UUID | None = None
         self.operation_id: str | None = None
+        self.trace = Trace()  # recorded at pipeline checkpoints, written with every update of the row
 
     def _ctx(self) -> AuditContext:
         return AuditContext("agent", self._principal.agent_id, self.request_id)
@@ -81,21 +83,28 @@ class RequestRecorder:
 
     def _route_values(self) -> dict[str, Any]:
         return {"service_id": self.service_id, "endpoint_id": self.endpoint_id, "operation_id": self.operation_id,
-                "delegation_id": self.delegation_id, "task_grant_id": self.task_grant_id}
+                "delegation_id": self.delegation_id, "task_grant_id": self.task_grant_id, "trace": self.trace.value()}
 
     async def begin(self) -> None:
         p = self._principal
+        self.trace.mark("authentication", "passed")  # rows exist only for authenticated credentials
+        if p.agent_type.value != "delegated":
+            for stage in ("delegation", "entitlement", "task"):
+                self.trace.mark(stage, "not_applicable")  # independent agents never carry customer authority
+        self.trace.at("resolution")
         try:
             async with self._factory() as session, session.begin():
                 session.add(ApiRequest(
                     id=self.request_id, organization_id=p.organization_id, agent_id=p.agent_id,
                     credential_id=p.credential_id, http_method=self._method, execution_status="not_dispatched",
+                    origin="approval_execution" if self.approval_id is not None else "agent", trace=self.trace.value(),
                 ))
         except Exception as exc:
             raise PersistenceFailure("begin") from exc
 
     async def reject(self, error_code: str, reason_code: str) -> None:
         """Request rejected before a decision (path, resolution, validation). Never dispatched."""
+        self.trace.fail(reason_code)
         try:
             async with self._factory() as session, session.begin():
                 await session.execute(update(ApiRequest).where(ApiRequest.id == self.request_id).values(
@@ -112,6 +121,10 @@ class RequestRecorder:
     async def decision(self, decision: Decision, *, error_code: str | None) -> None:
         """Persist the decision and, for ALLOW, the dispatch intent, before anything is sent upstream."""
         allow = decision.kind is DecisionKind.ALLOW
+        if decision.kind is DecisionKind.DENY:
+            self.trace.fail(decision.reason_code)
+        elif allow:
+            self.trace.mark("dispatch", "unknown")  # the intent is durable: from here on it may be in flight
         values: dict[str, Any] = dict(
             decision=decision.kind.value, reason_code=decision.reason_code, error_code=error_code,
             evidence=evidence_of(decision), execution_status="dispatching" if allow else "not_dispatched",
@@ -178,6 +191,7 @@ class RequestRecorder:
         return row
 
     async def _dispatch_intent(self, session: AsyncSession, decision: Decision, reason_code: str | None = None) -> None:
+        self.trace.mark("dispatch", "unknown")
         values: dict[str, Any] = dict(decision=decision.kind.value, reason_code=reason_code or decision.reason_code, error_code=None,
                                       evidence=evidence_of(decision), execution_status="dispatching", **self._route_values())
         await session.execute(update(ApiRequest).where(ApiRequest.id == self.request_id).values(**values))
@@ -345,11 +359,19 @@ class RequestRecorder:
         event = {"confirmed_response": "gateway.executed", "failed_pre_dispatch": "gateway.execution_failed",
                  "unknown": "gateway.execution_unknown"}[status]
         latency = self._latency()
+        if error_code == "upstream_invalid_response":
+            self.trace.mark("dispatch", "unknown")  # a response arrived but could not be trusted
+        elif status == "confirmed_response" and upstream_status is not None and 200 <= upstream_status < 300:
+            self.trace.mark("dispatch", "passed")
+        elif status in ("confirmed_response", "failed_pre_dispatch"):
+            self.trace.mark("dispatch", "failed")
+        else:
+            self.trace.mark("dispatch", "unknown")
         try:
             async with self._factory() as session, session.begin():
                 await session.execute(update(ApiRequest).where(ApiRequest.id == self.request_id).values(
                     execution_status=status, upstream_status=upstream_status, latency_ms=latency,
-                    completed_at=func.now(), error_code=error_code))
+                    completed_at=func.now(), error_code=error_code, trace=self.trace.value()))
                 await audit.record(
                     session, self._ctx(), organization_id=self._principal.organization_id, event_type=event,
                     target_type="api_request", target_id=self.request_id,

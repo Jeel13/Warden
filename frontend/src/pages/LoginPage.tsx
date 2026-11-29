@@ -1,5 +1,8 @@
-import { FormEvent, useState } from "react";
+import { type FormEvent, useState } from "react";
+import { ShieldCheck } from "lucide-react";
 import { LoginError } from "../api/auth";
+import { Button, Notice } from "../components/ui/primitives";
+import { Field, Input } from "../components/ui/forms";
 
 const MESSAGES = {
   invalid: "Sign-in failed. Check your username and password.",
@@ -7,12 +10,11 @@ const MESSAGES = {
   unavailable: "Sign-in is unavailable right now.",
 } as const;
 
-export function LoginPage({ onSignIn }: { onSignIn: (username: string, password: string) => Promise<void> }) {
+export function LoginPage({ onSignIn, expired }: { onSignIn: (username: string, password: string) => Promise<void>; expired: boolean }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
@@ -26,44 +28,23 @@ export function LoginPage({ onSignIn }: { onSignIn: (username: string, password:
       setBusy(false);
     }
   }
-
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-50">
-      <form onSubmit={submit} className="w-full max-w-sm space-y-4 rounded border border-slate-200 bg-white p-6">
-        <h1 className="text-xl font-semibold">Warden administrator sign-in</h1>
-        <label className="block text-sm">
-          Username
-          <input
-            className="mt-1 w-full rounded border border-slate-300 px-3 py-2"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            autoComplete="username"
-            required
-          />
-        </label>
-        <label className="block text-sm">
-          Password
-          <input
-            className="mt-1 w-full rounded border border-slate-300 px-3 py-2"
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoComplete="current-password"
-            required
-          />
-        </label>
-        {error && (
-          <p role="alert" className="text-sm text-red-700">
-            {error}
-          </p>
-        )}
-        <button
-          type="submit"
-          disabled={busy}
-          className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
-        >
-          {busy ? "Signing in…" : "Sign in"}
-        </button>
+    <div className="flex min-h-screen items-center justify-center p-6">
+      <form onSubmit={submit} className="w-full max-w-sm space-y-4 rounded-lg border border-zinc-800 bg-zinc-900/70 p-6">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="h-5 w-5 text-indigo-400" aria-hidden />
+          <h1 className="text-lg font-semibold text-zinc-50">Warden administrator sign-in</h1>
+        </div>
+        {expired && <Notice tone="warn">Your session has expired. Sign in again to continue.</Notice>}
+        <Field label="Username" htmlFor="login-username">
+          <Input id="login-username" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required />
+        </Field>
+        <Field label="Password" htmlFor="login-password">
+          <Input id="login-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+        </Field>
+        {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
+        <Button type="submit" variant="primary" disabled={busy} className="w-full justify-center">{busy ? "Signing in…" : "Sign in"}</Button>
+        <p className="text-xs text-zinc-500">Development build. Not production ready.</p>
       </form>
     </div>
   );

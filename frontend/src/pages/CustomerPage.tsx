@@ -27,7 +27,7 @@ export function CustomerPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6 text-slate-900 [color-scheme:light]">
       {!delegations ? (
         <CustomerLogin title="Manage agent access" onSignIn={signIn} />
       ) : (

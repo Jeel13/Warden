@@ -100,14 +100,28 @@ async def create_endpoint(
         return EndpointRead.model_validate(endpoint)
 
 
-@router.get("/{service_id}/endpoints", response_model=list[EndpointRead])
+@router.get("/{service_id}/endpoints")  # EndpointRead fields plus the read-only execution_control
 async def list_endpoints(
     request: Request, service_id: uuid.UUID, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
     principal: AdminPrincipal = Depends(current_admin),
 ):
     async with transaction(request) as session:
         rows = await _call(_registry(request, session, principal).list_endpoints(service_id, limit, offset))
-        return [EndpointRead.model_validate(e) for e in rows]
+        controls = {}
+        if rows:
+            from sqlalchemy import select
+            from app.delegation.models import EndpointControl
+            controls = {c.endpoint_id: c for c in await session.scalars(select(EndpointControl).where(
+                EndpointControl.organization_id == principal.organization_id, EndpointControl.endpoint_id.in_([e.id for e in rows])))}
+        result = []
+        for e in rows:
+            c = controls.get(e.id)
+            item = EndpointRead.model_validate(e).model_dump(mode="json")
+            # Read-only, trusted execution controls (created by the seed; there is no API to change them).
+            item["execution_control"] = None if c is None else {
+                "requires_task": c.requires_task, "budget_field": c.budget_field, "no_effect_statuses": list(c.no_effect_statuses)}
+            result.append(item)
+        return result
 
 
 @router.get("/{service_id}/endpoints/{endpoint_id}", response_model=EndpointRead)

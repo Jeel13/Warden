@@ -26,6 +26,8 @@ class ApiRequest(Base):
         CheckConstraint("upstream_status is null or upstream_status between 100 and 599", name="ck_api_requests_upstream_status"),
         CheckConstraint("upstream_status is null or execution_status = 'confirmed_response'", name="ck_api_requests_upstream_confirmed"),
         CheckConstraint("latency_ms is null or latency_ms >= 0", name="ck_api_requests_latency"),
+        CheckConstraint("trace is null or jsonb_typeof(trace) = 'object'", name="ck_api_requests_trace"),
+        CheckConstraint("origin in ('agent','approval_execution')", name="ck_api_requests_origin"),
         Index("ix_api_requests_org_created", "organization_id", "created_at"),
         Index("ix_api_requests_agent_created", "agent_id", "created_at"),
         ForeignKeyConstraint(["organization_id", "delegation_id"], ["delegations.organization_id", "delegations.id"],
@@ -53,3 +55,7 @@ class ApiRequest(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     delegation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     task_grant_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    # Specification 08: the bounded authorization trace (null for requests recorded before it existed) and
+    # whether the row is an agent submission or the execution of an approved request.
+    trace: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    origin: Mapped[str] = mapped_column(String, nullable=False, default="agent", server_default=text("'agent'"))

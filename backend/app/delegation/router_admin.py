@@ -3,13 +3,13 @@
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.audit.service import AuditContext, parse_request_id
 from app.core.errors import ApiError
 from app.core.transaction import transaction
 from app.delegation import service
-from app.delegation.models import TaskGrant
+from app.delegation.models import BudgetReservation, TaskGrant
 from app.delegation.schemas import DelegationRead, TaskRead
 from app.identity.admin_auth import AdminPrincipal
 from app.identity.admin_deps import admin_mutation, current_admin
@@ -70,3 +70,39 @@ async def revoke_task(request: Request, task_id: uuid.UUID, principal: AdminPrin
     async with transaction(request) as session:
         task = await _task(session, principal.organization_id, task_id, lock=True)
         return service.task_read(await service.finish_task(session, principal.organization_id, task, status="revoked", ctx=_ctx(request, principal)))
+
+
+async def _budget(session, org: uuid.UUID, holder_column, holder_id: uuid.UUID, budget: int | None, used: int) -> dict:
+    """Usage split by reservation status. `unknown` amounts are retained (possibly executed): never available."""
+    sums = {status: total for status, total in await session.execute(
+        select(BudgetReservation.status, func.coalesce(func.sum(BudgetReservation.amount_cents), 0))
+        .where(BudgetReservation.organization_id == org, holder_column == holder_id).group_by(BudgetReservation.status))}
+    recent = (await session.scalars(select(BudgetReservation).where(BudgetReservation.organization_id == org, holder_column == holder_id)
+                                    .order_by(BudgetReservation.created_at.desc()).limit(50))).all()
+    return {
+        "budget_cents": budget, "used_cents": used, "consumed_cents": int(sums.get("consumed", 0)),
+        "reserved_cents": int(sums.get("reserved", 0)), "unknown_cents": int(sums.get("unknown", 0)),
+        "released_cents": int(sums.get("released", 0)),
+        "available_cents": None if budget is None else max(0, budget - used),
+        "reservations": [{"id": str(r.id), "amount_cents": r.amount_cents, "status": r.status, "api_request_id": str(r.api_request_id),
+                          "task_grant_id": str(r.task_grant_id) if r.task_grant_id else None,
+                          "created_at": r.created_at.isoformat(), "settled_at": r.settled_at.isoformat() if r.settled_at else None}
+                         for r in recent],
+    }
+
+
+@router.get("/delegations/{delegation_id}/budget")
+async def delegation_budget(request: Request, delegation_id: uuid.UUID, principal: AdminPrincipal = Depends(current_admin)):
+    async with transaction(request) as session:
+        d = await service.get_delegation(session, principal.organization_id, delegation_id)
+        return await _budget(session, principal.organization_id, BudgetReservation.delegation_id, d.id, d.budget_cents, d.budget_used_cents)
+
+
+@router.get("/task-grants/{task_id}/budget")
+async def task_budget(request: Request, task_id: uuid.UUID, principal: AdminPrincipal = Depends(current_admin)):
+    async with transaction(request) as session:
+        t = await _task(session, principal.organization_id, task_id)
+        view = await _budget(session, principal.organization_id, BudgetReservation.task_grant_id, t.id, t.budget_cents, t.budget_used_cents)
+        view["operations"] = {"max": t.max_budget_operations, "used": t.budget_operations_used,
+                              "remaining": max(0, t.max_budget_operations - t.budget_operations_used)}
+        return view

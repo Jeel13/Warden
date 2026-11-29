@@ -1,0 +1,17 @@
+# Isolated stack for browser verification (Specification 08). Use only with a separate project name:
+#   docker compose -p warden-browser -f docker-compose.yml -f docker-compose.browser.yml up -d
+# The project gets its own PostgreSQL volume (warden-browser_warden-db), MerchantHub and Warden, so browser
+# scenarios that execute refunds never touch the development data. Only published ports and the browser origin differ.
+services:
+  backend:
+    ports: !override
+      - "127.0.0.1:18000:8000"
+    environment:
+      ADMIN_ALLOWED_ORIGINS: http://127.0.0.1:15173
+      CONSENT_URL_BASE: http://127.0.0.1:15173/consent/
+  frontend:
+    ports: !override
+      - "127.0.0.1:15173:5173"
+    environment:
+      BACKEND_PROXY_TARGET: http://backend:8000
+      GATEWAY_PUBLIC_ORIGIN: http://127.0.0.1:18000

@@ -49,7 +49,7 @@ Changing `POSTGRES_*` variables does not change credentials inside an initialize
 | db (PostgreSQL) | private Compose network | no host port |
 | merchant-hub | private Compose network | no host port (`http://merchant-hub:9000` inside Compose) |
 
-Check with `docker compose ps`. The frontend proxies `/api` and `/health` to the backend. No CORS is configured.
+Check with `docker compose ps`. The frontend proxies `/api` and `/health` to the backend. No CORS is configured. The gateway is served only on the backend origin (see Dashboard).
 
 ## Health
 - `GET /health/live`: process is up. Touches no dependency.
@@ -249,6 +249,73 @@ The requesting agent can call `GET /api/v1/agent/approvals/{id}` with the same a
 
 It runs in `tests/integration/test_delegation_e2e.py` (68 checks), never against the development data, because it performs real refunds and edits a policy description (then restores it, which leaves the version two higher).
 
+## Dashboard
+The frontend (http://127.0.0.1:5173) is a dark administration dashboard over the existing APIs, with real data only.
+
+**Pages.** A persistent sidebar links to:
+- **Overview:** counts, activity chart, decision distribution, recent requests and pending approvals. It polls every 15 s.
+- **Requests:** the explorer and the authorization request inspector.
+- **Approvals.**
+- **Audit logs.**
+- **Agents:** registration, lifecycle, and credentials (issue and revoke).
+- **Services:** endpoints, with read-only schemas, trusted context and execution controls. Service name, enabled and timeout can be edited, and so can endpoint enabled and risk level.
+- **Policies:** list and detail, a JSON editor with `expected_version` conflict handling, and enable/disable.
+- **Delegations and Task grants:** inspection, the budget split and revocation.
+
+Every page has a URL, so refresh and deep links work. Filters live in the query string. A 401 from any admin API returns to sign-in with "session expired" and keeps the URL. The customer pages (`/consent/{id}`, `/customer`) stay separate, outside the admin shell.
+
+**Client-side secrets.** Issued credentials appear once, in the issuance dialog, with a copy action. They live only in component state. Nothing is written to localStorage, sessionStorage or URLs, and the browser check verifies this.
+
+**Read APIs (administrator session, own organization):**
+- `GET /api/v1/dashboard/summary?window=24h|7d|30d`
+- `GET /api/v1/dashboard/activity?window=24h|7d|30d`
+- `GET /api/v1/gateway-requests` with filters `agent_id`, `service_id`, `operation_id`, `decision` (`ALLOW|DENY|REVIEW|none`), `execution_status`, `origin`, `since` and `until`
+- `GET /api/v1/gateway-requests/{id}`
+- `GET /api/v1/audit-events` with filters `event_type`, `category`, `actor_type`, `actor_id`, `target_type`, `target_id`, `request_id`, `operation_id`, `decision`, `since` and `until`
+- `GET /api/v1/audit-events/{id}`
+- `GET /api/v1/delegations/{id}/budget`
+- `GET /api/v1/task-grants/{id}/budget`
+
+Lists take `limit` (1 to 100) and `offset`. Times must be ISO 8601 with a time zone, `since < until`, at most 90 days apart. Invalid filters return 422. The endpoint list also returns a read-only `execution_control`. No request or response body, token, hash or service credential is returned. Secret-looking keys in audit data are redacted on read as well as at write.
+
+**Metric semantics.**
+- *Original requests* are authenticated agent submissions (`api_requests.origin = 'agent'`). Unauthenticated requests are not recorded.
+- *Approval executions* (`origin = 'approval_execution'`) are the records created when an administrator approves. They are counted separately and never as new submissions. A REVIEW stays a REVIEW in the counts after approval.
+- *Allowed*, *denied* and *review required* count recorded decisions in the window.
+- *Rejected* counts requests that ended before any decision: invalid path, unknown endpoint, or validation.
+- The window is bucket-aligned UTC. 24h means this hour and the 23 before it. 7d and 30d are whole UTC days.
+- The other counts are current state, not windowed:
+  - *Unknown outcomes*: `execution_status = 'unknown'`, either origin. Shown in amber as possibly executed, never as failures.
+  - *Unrecorded outcomes*: requests still `dispatching` after 5 minutes.
+  - Pending approvals that have not expired.
+  - Active agents.
+  - Registered and enabled services.
+  - Active delegations and tasks, meaning status active and not expired.
+- No percentages are computed beyond the shares of the shown counts, and there are no trends.
+
+**Authorization trace.** Each gateway request records a bounded trace in `api_requests.trace` (migration `0009`):
+- **Stages:** authentication, organization, resolution, validation, delegation, entitlement, resource, task, policy, budget, approval, dispatch.
+- **States:** passed, failed, review, pending, not applicable or unknown. A stage is only recorded at points the existing pipeline reaches.
+- **Failures:** a failure marks exactly one stage, chosen by its reason code or by the stage in progress.
+- **Display:** unrecorded stages after a stopping point show as *not reached*. Other unrecorded stages show as *unknown*, never as passed.
+- **Historical requests** recorded before `0009` have no trace, and the inspector says so.
+
+The evaluator is unchanged.
+
+**Gateway and the frontend origin.** The gateway stays on the backend origin (http://127.0.0.1:8000/gateway/...). Vite's development proxy resolves dot segments, including percent-encoded ones, before Warden could validate the raw path. Before Specification 08, `/api/../gateway/...` could reach the gateway through the `/api` proxy rule in normalized form. The Vite server now has a middleware that runs before its proxy:
+- it refuses any path with dot segments, encoded dots or slashes, or backslashes (400);
+- it answers every path that resolves to `/gateway` with a fixed 404 JSON response pointing to the backend origin.
+
+Neither is forwarded. `tests/integration/test_frontend_origin.py` checks this against the running frontend.
+
+**Browser verification.** `demo/browser/check.mjs` drives the installed Google Chrome through `playwright-core` against an isolated Compose project. That project has its own database volume, MerchantHub and Warden on ports 15173 and 18000, so its refunds never touch development data:
+```sh
+demo/browser/stack.sh up                       # isolated project "warden-browser" (provisioned, migrated, seeded)
+(cd demo/browser && npm install && set -a && . ../../.env && set +a && \
+  CUSTOMER_PASSWORD="$MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD" node check.mjs)
+demo/browser/stack.sh down                     # removes only the isolated project and its volume
+```
+
 ## Tests
 Rebuild after code changes (`docker compose build`). Images copy the source and do not bind-mount it.
 ```sh
@@ -266,6 +333,8 @@ docker compose run --rm backend pytest tests/unit
 # MerchantHub (uses merchanthub_test)
 docker compose run --rm merchant-hub-test
 
+# Frontend origin (needs the running Compose frontend)
+docker compose run --rm -e APP_ENV=test -e POSTGRES_DB=warden_test -e FRONTEND_URL=http://frontend:5173 backend-tools pytest tests/integration/test_frontend_origin.py
 # Frontend type check and build
 docker compose run --rm --no-deps frontend sh -c 'npm run typecheck && npm run build'
 ```
@@ -280,8 +349,9 @@ Python dependencies are pinned in `backend/requirements.txt`, `backend/requireme
 - Approvals have no notifications, approval chains, multi-approver rules or delegation of approval rights. Execution is synchronous in the approve request. Expired approvals are marked lazily, not by a background job.
 - The customer password passes through Warden on its way to MerchantHub (not stored or logged). Demo customer passwords are present in the MerchantHub container environment for its seed.
 - `endpoint_controls` has no management API (created by the seed). One trusted identity provider is configured through settings.
-- The gateway is served only on the backend port. The Vite dev server answers `/gateway/...` with the frontend page.
-- The frontend has sign-in, sign-out, the status shell and the Approvals page. There are no other management pages.
+- The gateway is served only on the backend origin. The Vite dev server answers `/gateway/...` with a fixed 404 JSON response and refuses ambiguous paths. Raw-path preservation through its proxy cannot be guaranteed.
+- The dashboard has no service or endpoint creation, no changes to resource contexts, schemas or execution controls, and no policy simulator. Administrator list APIs for agents, services, policies, delegations and tasks are capped at 100 rows in the UI, and the delegation and task lists are oldest first.
+- Approvals list polling (10 to 15 s) is the only live update. There are no WebSockets or notifications. The development frontend is the Vite dev server, not a production build deployment.
 - Agent authentication failures are not audited yet (the gateway specification decides volume and context). Duplicate JSON keys are not rejected on administrator requests.
 - `resource_context` and `request_schema` cannot be changed after endpoint registration.
 - The login limiter is in-process and resets on restart.

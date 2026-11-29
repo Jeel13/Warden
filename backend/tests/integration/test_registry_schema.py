@@ -91,6 +91,13 @@ async def test_endpoint_cannot_reference_another_organizations_service(conn):
 
 
 async def test_migration_downgrade_and_upgrade(engine, migrated_database):
+    down = run_command("alembic", "downgrade", "0008")
+    assert down.returncode == 0, down.stderr
+    async with engine.connect() as c:
+        cols = {r[0] for r in await c.execute(text("select column_name from information_schema.columns where table_name='api_requests'"))}
+        indexes = {r[0] for r in await c.execute(text("select indexname from pg_indexes where tablename='audit_events'"))}
+    assert not cols & {"trace", "origin"}
+    assert not indexes & {"ix_audit_events_org_request", "ix_audit_events_org_target"}
     down = run_command("alembic", "downgrade", "0007")
     assert down.returncode == 0, down.stderr
     async with engine.connect() as c:

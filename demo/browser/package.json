@@ -1,0 +1,8 @@
+{
+  "name": "warden-browser-check",
+  "private": true,
+  "type": "module",
+  "description": "Real-browser verification of the Warden dashboard against the isolated warden-browser Compose project.",
+  "scripts": { "check": "node check.mjs" },
+  "devDependencies": { "playwright-core": "1.65.1" }
+}

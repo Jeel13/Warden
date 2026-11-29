@@ -167,10 +167,14 @@ class GatewayPipeline:
         slug, path = self._parse_path(request)
         route = await self._resolve(principal, recorder, slug, request.method, path)
         control = await self._load_control(principal, route)
+        recorder.trace.at("validation")
         validated = await self._validate_request(request, route, control, principal)
+        recorder.trace.mark("validation", "passed")
         auth = await self._authorize(principal, route, validated, recorder, control)
         if auth.decision.kind is DecisionKind.REVIEW:
+            recorder.trace.mark("approval", "pending")
             return await self._create_approval(principal, recorder, route, validated, auth)
+        recorder.trace.mark("approval", "not_applicable")
         await self._enforce(recorder, auth.decision, auth.reservation)
         return await self._dispatch(request, principal, recorder, route, validated, authority=auth.authority, control=control,
                                     reservation=auth.reservation)
@@ -182,6 +186,7 @@ class GatewayPipeline:
         """Every authorization step after request validation. DENY is recorded and raised here; ALLOW and REVIEW
         are returned with their final context, policies, authority and (for budget-consuming operations) the
         reservation to make. Shared by direct requests and approval execution."""
+        recorder.trace.at("policy")
         policies, agent_active = await self._load_authorization_inputs(principal, route, recorder)
         authority = await self._load_authority(principal, route, validated, control, recorder)
 
@@ -197,26 +202,41 @@ class GatewayPipeline:
         entitlement_ok = False
         if authority is not None and authority.delegation.verified:
             entitlement_ok = await self._entitlement(principal, authority, route, recorder)
+            if entitlement_ok:
+                recorder.trace.mark("entitlement", "passed")
             early = evaluate(policies, context(None, entitlement_ok))
             if early.kind is DecisionKind.DENY and is_early_final(early.reason_code):
                 await self._enforce(recorder, early)
 
         resource: Resource | None = None
-        if route.endpoint.resource_context is not None:
+        if route.endpoint.resource_context is None:
+            recorder.trace.mark("resource", "not_applicable")
+        else:
+            recorder.trace.at("resource")
             try:
                 resource = await self._fetch_context(route, validated, principal, recorder.request_id)
             except ContextFailure as failure:
                 await self._enforce(recorder, _system_decision(failure.reason_code))
             if authority is not None and authority.subject is not None and resource.owner_id != authority.subject:
                 await self._enforce(recorder, _system_decision("resource_not_owned"))  # looks like no_matching_allow externally
+            recorder.trace.mark("resource", "passed")
+            recorder.trace.at("policy")
         final = context(resource, entitlement_ok)
         decision = evaluate(policies, final)
         if decision.kind is DecisionKind.DENY:
             await self._enforce(recorder, decision)
-
+        # Not a DENY: the evaluator verified every hard boundary, the delegation and the task (decision order).
+        if authority is not None:
+            recorder.trace.mark("delegation", "passed")
+            recorder.trace.mark("task", "not_applicable" if authority.task.applicability is Applicability.NOT_APPLICABLE else "passed")
+        recorder.trace.mark("policy", "review" if decision.kind is DecisionKind.REVIEW else "passed")
         reservation = None
         if authority is not None and control is not None and control.budget_field:
+            recorder.trace.at("budget")
             reservation = await self._budget_check(principal, recorder, route, validated, authority, control)
+            recorder.trace.mark("budget", "passed")
+        else:
+            recorder.trace.mark("budget", "not_applicable")
         return Authorized(decision, policies, final, authority, control, reservation)
 
     # ------------------------------------------------------------------ approvals: creation
@@ -361,7 +381,9 @@ class GatewayPipeline:
             if route.endpoint.endpoint_id != a.endpoint_id or dict(route.endpoint.path_params) != stored["path_params"]:
                 raise Reject("invalid_request", "endpoint_changed")
             control = await self._load_control(principal, route)
+            recorder.trace.at("validation")
             validated = self._revalidate_body(route, stored)
+            recorder.trace.mark("validation", "passed")
             auth = await self._authorize(principal, route, validated, recorder, control)
         except Reject as rejection:
             await self._record_reject(recorder, rejection)
@@ -385,6 +407,8 @@ class GatewayPipeline:
                 await self._invalidate(a.id, org, "review_changed", actor=admin_ctx)
                 return "invalidated"
 
+        recorder.trace.at("approval")
+        recorder.trace.mark("approval", "passed")  # approved by an administrator; a refused claim fails a stage below
         try:
             await recorder.claim_approval(auth.decision, a.id, admin.administrator_id, note, auth.reservation)
         except ReservationRefused as refused:
@@ -497,6 +521,8 @@ class GatewayPipeline:
         except Exception:
             raise Reject("dependency_unavailable", "resolution_unavailable") from None
         recorder.set_route(route.service.id, route.endpoint.endpoint_id, route.endpoint.operation_id)
+        recorder.trace.mark("organization", "passed")  # resolved within the principal's organization only
+        recorder.trace.mark("resolution", "passed")
         return route
 
     # ------------------------------------------------------------------ step 4: request validation

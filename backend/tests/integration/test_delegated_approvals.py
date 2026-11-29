@@ -194,3 +194,59 @@ async def test_repeating_the_original_request_after_execution_does_not_repeat_it
     again = await refund(client, task["token"], 7500, headers=headers)
     assert again.status_code in (202, 409), again.text
     assert await hub_refunds(hub) == (7500, 1) and len(await reservations(engine, d["delegation_id"])) == 1
+# ------------------------------------------------------------------ Specification 08: the trace of delegated requests
+async def _stages(engine, request_id):
+    from app.gateway.trace import explain
+    async with engine.connect() as c:
+        trace = (await c.execute(text("select trace from api_requests where id = cast(:i as uuid)"), {"i": request_id})).scalar_one()
+    return {s["stage"]: s["status"] for s in explain(trace)["stages"]}
+async def test_a_delegated_refund_records_every_stage(env, transport, hub, engine):
+    _, _, client, _, d = env
+    task = (await create_task(client, d["token"])).json()
+    r = await refund(client, task["token"], 2500)
+    assert r.status_code == 201
+    s = await _stages(engine, r.headers["x-request-id"])
+    assert all(s[k] == "passed" for k in ("authentication", "organization", "resolution", "validation", "delegation", "entitlement",
+                                           "resource", "task", "policy", "budget", "dispatch")), s
+    assert s["approval"] == "not_applicable"
+async def test_a_delegated_budget_denial_fails_the_budget_stage(env, transport, hub, engine):
+    _, _, client, _, d = env
+    task = (await create_task(client, d["token"], limits={"budget_cents": 3000, "max_amount_cents": 3000})).json()
+    r = await refund(client, task["token"], 4000)
+    assert r.status_code == 403
+    s = await _stages(engine, r.headers["x-request-id"])
+    assert s["budget"] == "failed" and s["dispatch"] == "not_reached" and s["entitlement"] == "passed"
+async def test_a_delegated_entitlement_denial_fails_the_entitlement_stage(env, transport, hub, engine):
+    _, _, client, _, d = env
+    task = (await create_task(client, d["token"])).json()
+    await hub.sql("update customers set refunds_enabled = false where id = 'customer_001'")
+    r = await refund(client, task["token"], 100)
+    s = await _stages(engine, r.headers["x-request-id"])
+    assert s["entitlement"] == "failed" and s["resource"] == "not_reached" and s["dispatch"] == "not_reached"
+# ------------------------------------------------------------------ Specification 08: budget breakdowns
+async def test_budget_breakdown_separates_consumed_reserved_and_unknown(env, transport, hub, engine):
+    tenant, _, client, _, d = env
+    task = (await create_task(client, d["token"], max_budget_operations=2)).json()
+    assert (await refund(client, task["token"], 2500)).status_code == 201
+    transport.faults["/orders/1042/refund"] = ("after", httpx.ReadTimeout("slow"))
+    assert (await refund(client, task["token"], 1500)).status_code == 504
+    b = (await tenant.client.get(f"/api/v1/delegations/{d['delegation_id']}/budget")).json()
+    assert (b["consumed_cents"], b["unknown_cents"], b["reserved_cents"], b["used_cents"]) == (2500, 1500, 0, 4000)
+    assert b["available_cents"] == 20000 - 4000  # the unknown amount is never available again
+    t = (await tenant.client.get(f"/api/v1/task-grants/{task['id']}/budget")).json()
+    assert t["operations"] == {"max": 2, "used": 2, "remaining": 0} and t["available_cents"] == 10000 - 4000
+    assert {r["status"] for r in t["reservations"]} == {"consumed", "unknown"}
+async def test_budget_breakdowns_are_organization_scoped(env, make_tenant):
+    _, _, client, _, d = env
+    task = (await create_task(client, d["token"])).json()
+    other = await make_tenant()
+    assert (await other.client.get(f"/api/v1/delegations/{d['delegation_id']}/budget")).status_code == 404
+    assert (await other.client.get(f"/api/v1/task-grants/{task['id']}/budget")).status_code == 404
+async def test_endpoint_list_shows_read_only_execution_controls(env):
+    tenant, world, *_ = env
+    endpoints = (await tenant.client.get(f"/api/v1/services/{world.service_id}/endpoints")).json()
+    by_op = {e["operation_id"]: e for e in endpoints}
+    assert by_op["orders.refund"]["execution_control"] == {"requires_task": True, "budget_field": "amount_cents",
+                                                          "no_effect_statuses": by_op["orders.refund"]["execution_control"]["no_effect_statuses"]}
+    assert 409 in by_op["orders.refund"]["execution_control"]["no_effect_statuses"]
+    assert by_op["products.read"]["execution_control"] is None

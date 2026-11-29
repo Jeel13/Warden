@@ -32,7 +32,7 @@ export function ConsentPage({ consentId }: { consentId: string }) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6 text-slate-900 [color-scheme:light]">
       {!consent ? (
         <CustomerLogin title="Review an access request" onSignIn={signIn} />
       ) : (

@@ -2,7 +2,7 @@
 
 Warden is an authorization gateway that lets external AI agents call a SaaS provider's existing REST APIs with constrained, revocable permissions. MerchantHub is a fictional demo upstream.
 
-**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication and agent credentials.** The Compose setup here is a **development environment**, not a production deployment configuration.
+**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication, agent credentials and a deterministic policy engine.** The Compose setup here is a **development environment**, not a production deployment configuration.
 
 ## Requirements
 Docker with Compose v2. Nothing else is needed on the host. No paid services and no LLM.
@@ -18,7 +18,7 @@ docker compose run --rm backend-tools python -m app.cli provision-databases     
 docker compose up -d --build                                                       # 3. everything else
 docker compose run --rm backend alembic upgrade head                               # 4. Warden schema (Alembic)
 docker compose run --rm merchant-hub python -m merchant_hub.cli init-schema        # 5. MerchantHub schema
-docker compose run --rm backend python -m app.cli seed                             # 6. demo organization + MerchantHub registry
+docker compose run --rm backend python -m app.cli seed                             # 6. demo organization, MerchantHub registry, demo agents and policies
 docker compose run --rm merchant-hub python -m merchant_hub.cli seed               # 7. MerchantHub demo data
 docker compose run --rm admin-provision python -m app.cli provision-admin          # 8. administrator account (ADMIN_USERNAME / ADMIN_PASSWORD from .env)
 ```
@@ -97,6 +97,33 @@ curl -s -b jar -H 'Origin: http://127.0.0.1:5173' -H 'X-CSRF-Token: <csrf_token>
 
 **Audit.** `audit_events` records login success and failure, logout, administrator provisioning, agent and credential lifecycle, and registry changes (including seed creations). Mutations and their events commit together. Failed-login events are written in their own transaction and carry no submitted values. There is no audit query API yet. The log is append-only through the application interface only. It is not tamper-proof: the application's database role can modify the table.
 
+## Policy engine
+The engine decides **ALLOW**, **DENY** or **REVIEW** for a request, from typed context and stored policies. It is deterministic and knows nothing about MerchantHub. It does not execute anything, there is no evaluation endpoint, and nothing calls it yet: the gateway specification will build the context from authenticated and trusted sources. An agent can never submit a context.
+
+**Architecture.** `backend/app/policies/`: the pure core (`domain`, `fields`, `context`, `definition`, `endpoint_check`, `evaluator`, `strictjson`) imports only the standard library and itself (a test checks the imports), and does no I/O, logging or authentication. `models`, `service`, `schemas`, `router` and `demo_seed` handle persistence, validation, the API and seeding. Policy rows are loaded with `load_policies()` and converted to pure objects by the same parser that validates writes.
+
+**Policy language** (JSON). A policy has a `target` and `rules`:
+```json
+{"target": {"agent_ids": ["<uuid>"], "operation_ids": ["orders.refund"], "agent_type": "delegated"},
+ "rules": [
+   {"id": "owned-order", "effect": "allow",
+    "conditions": [{"field": "resource.owner_id", "op": "eq", "value_from": "principal.delegated_user_id"}]},
+   {"id": "large-refund-review", "effect": "review",
+    "conditions": [{"field": "request.body.amount_cents", "op": "gt", "value": 5000}]}]}
+```
+- `agent_ids` and `operation_ids` are explicit lists (no wildcards). `agent_type` only restricts, it never selects agents.
+- Operators: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `exists`. Ordering operators take integers only. `in` and `not_in` take 1 to 50 scalars of one type. `exists` takes `true` or `false`. `value_from` (comparison operators only) names a trusted field.
+- Fields: `principal.agent_id|agent_type|organization_id|delegated_user_id`, `action.operation_id|method`, `resource.type|id|owner_id`, `resource.attributes.<n>`, and the agent-controlled `request.path.<n>`, `request.query.<n>`, `request.body.<n>`. Nothing else, and nothing deeper.
+- Conditions are ANDed in order with short-circuiting. An empty list is an explicit unconditional rule. There are no expressions, regular expressions or function calls.
+- Limits: 20 rules, 10 conditions per rule, 50 list items, 128 character strings, integers within ±10^12, 16 KiB per definition. Comparisons are strict: `"5000"`, `true` and `5000.0` never equal or compare with the integer 5000.
+- At write time the definition is checked against the registered endpoints: body fields must exist in the operation's `request_schema` with the right type, path fields must exist in the template, and `resource.*` fields need a `resource_context`. A policy's rules apply to all of its operations, so group operations by their fields.
+
+**Decision order.** (1) invalid context, a missing or unsatisfied hard boundary (organization, agent scope, customer entitlement), a delegation or task failure: DENY. (2) any matching `deny` rule: DENY. (3) no matching `allow` rule: DENY (`no_applicable_policy` or `no_matching_allow`). (4) a matching `review` rule: REVIEW. (5) otherwise ALLOW. `review` rules never grant access. Disabled policies and other organizations' policies never apply. Delegated agents always need verified delegation (customer identity, entitlement boundary, operation within the delegation), independent agents never have one, and a task, when required, must be verified and in scope. A missing field is an error, not null or false, except under `exists`. Any evaluation error denies the whole request (`evaluation_error`). Results carry the decision, a stable reason code, a fixed explanation, the matched rules (policy ID, version, rule ID, effect, in deterministic order) and review requirements. They never contain resource values.
+
+**Management API** (`/api/v1/policies`, administrator session, origin and CSRF for mutations): `POST`, `GET`, `GET /{id}`, `PATCH /{id}`, `POST /{id}/disable`, `POST /{id}/enable`. Bodies must be strict JSON (duplicate keys are rejected). Mutations carry `expected_version`: a stale one returns 409 `version_conflict`, and concurrent updates are serialized by a row lock. Every effective change (including enable and disable) bumps `version` by one. A change that changes nothing does not. Policies are never deleted. Errors use the standard envelope, with an extra `detail` such as `rules[0].conditions[1].op` for `invalid_policy` and `invalid_reference` (it never echoes input). Each mutation writes an `audit_events` row in the same transaction, with the full definition in `details`, so every version can be reconstructed from the audit log. There is no revision table.
+
+**Demonstration policies.** `seed` also registers the agents `Inventory Scout` (independent) and `Shopping Assistant` (delegated) if absent, and five policies: Inventory Scout may `products.read` and `inventory.read`; Shopping Assistant may `products.read`, may `orders.read` and `orders.tracking` for orders it owns (`resource.owner_id` equals the delegated customer), may `orders.refund` for owned orders with REVIEW above 5000 cents, and is explicitly denied `orders.delete`. Everything else is denied by default. Policies target the agents' IDs. The seed issues no credentials and creates no delegations, tasks or customers. Existing agents or policies that differ are reported as drift (exit 3) and never modified. An administrator disabling a policy is not drift. Issue a credential for a demo agent with the credentials API when you need one.
+
 ## Tests
 Rebuild after code changes (`docker compose build`). Images copy the source and do not bind-mount it.
 ```sh
@@ -122,12 +149,14 @@ Integration tests refuse to run unless the database is `warden_test` (`APP_ENV=t
 Python dependencies are pinned in `backend/requirements.txt`, `backend/requirements-dev.txt` and `demo/merchant_hub/requirements*.txt`. The direct dependencies are listed in the `*.in` files. Node dependencies are locked in `frontend/package-lock.json` (install with `npm ci`).
 
 ## Current limitations
-- Mounted routes: health, administrator authentication, agent and credential management, registry management. There is no gateway proxy, agent-facing route, consent, policy, delegation, task or approval endpoint yet.
+- Mounted routes: health, administrator authentication, agent and credential management, registry management, policy management. There is no gateway proxy, agent-facing route, consent, delegation, task or approval endpoint yet. Nothing calls the policy engine yet, and policy changes only take effect once the gateway exists.
 - The frontend has only sign-in, sign-out and the status shell. There are no management pages.
 - Agent authentication failures are not audited yet (the gateway specification decides volume and context). Duplicate JSON keys are not rejected on administrator requests.
 - `request_schema` is stored and validated as a minimal subset, but not enforced until the gateway exists. `resource_context` and `request_schema` cannot be changed after endpoint registration.
 - The gateway must pass the raw, undecoded ASGI `raw_path` to the resolver, which rejects `%` and other unsafe characters. It must validate before any decoding or normalization, and must re-check the upstream origin at dispatch.
 - The login limiter is in-process and resets on restart.
+- Policies cannot target by agent type alone, use wildcards or arbitrary expressions. There is no policy simulator, no policy editor page and no separate revision table (the audit log holds the history).
+- Policies are not re-validated when an endpoint changes, because endpoints cannot be deleted and their security-sensitive fields cannot be changed through the API.
 - No MerchantHub reset command, no OpenAPI import.
 - No CI/CD and no production deployment configuration. Images are development images that include test tooling.
 - Not production ready.

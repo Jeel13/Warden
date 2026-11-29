@@ -29,6 +29,9 @@ MESSAGES = {
     "ambiguous_route": "The route overlaps an existing route.",
     "invalid_destination": "The upstream destination is not allowed.",
     "invalid_auth_config": "The authentication configuration is not allowed.",
+    "invalid_policy": "The policy definition is not valid.",
+    "invalid_reference": "A referenced service, agent or operation does not exist.",
+    "version_conflict": "The policy was changed by someone else. Reload and try again.",
 }
 STATUS_CODES = {404: "not_found", 405: "method_not_allowed"}
 # Reason code to HTTP status for ApiError and registry errors.
@@ -38,29 +41,34 @@ CODE_STATUS = {
     "conflict_slug": 409, "conflict_operation_id": 409, "conflict_route": 409, "conflict_name": 409,
     "invalid_transition": 409, "agent_not_active": 409,
     "ambiguous_route": 422, "invalid_destination": 422, "invalid_auth_config": 422,
+    "invalid_policy": 422, "invalid_reference": 422, "version_conflict": 409,
 }
 
 
 class ApiError(Exception):
     """A deliberate, client-visible failure with a stable reason code. Messages are fixed strings."""
 
-    def __init__(self, code: str, headers: dict[str, str] | None = None) -> None:
+    def __init__(self, code: str, headers: dict[str, str] | None = None, detail: str | None = None) -> None:
         super().__init__(code)
         self.code = code
         self.status = CODE_STATUS[code]
         self.headers = headers
+        self.detail = detail  # a safe, structural location such as "rules[0].conditions[1].op". Never user input.
 
 UNKNOWN_REQUEST_ID = "unknown"
 
 
-def error_body(code: str, request_id: str) -> dict[str, Any]:
-    return {"error": {"code": code, "message": MESSAGES[code], "request_id": request_id}}
+def error_body(code: str, request_id: str, detail: str | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"code": code, "message": MESSAGES[code], "request_id": request_id}
+    if detail is not None:
+        body["detail"] = detail
+    return {"error": body}
 
 
 def error_response(
-    request_id: str, status_code: int, code: str, headers: dict[str, str] | None = None
+    request_id: str, status_code: int, code: str, headers: dict[str, str] | None = None, detail: str | None = None
 ) -> JSONResponse:
-    return JSONResponse(error_body(code, request_id), status_code=status_code, headers=headers)
+    return JSONResponse(error_body(code, request_id, detail), status_code=status_code, headers=headers)
 
 
 def _request_id(request: Request) -> str:
@@ -77,7 +85,7 @@ async def _validation_handler(request: Request, exc: RequestValidationError) -> 
 
 
 async def _api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
-    return error_response(_request_id(request), exc.status, exc.code, headers=exc.headers)
+    return error_response(_request_id(request), exc.status, exc.code, headers=exc.headers, detail=exc.detail)
 
 
 def install_error_handlers(app: FastAPI) -> None:

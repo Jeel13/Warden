@@ -10,6 +10,7 @@ from app.main import create_app
 FOUNDATION_ROUTES = {("/health/live", "GET"), ("/health/ready", "GET")}
 # Routes explicitly approved by specifications. Add a route here only when its specification approves it.
 # Specification 03: administrator authentication, agent identities and credentials, registry management.
+# Specification 04: policy management. There is deliberately no evaluation endpoint and no delete.
 APPROVED_ROUTES: set[tuple[str, str]] = {
     ("/api/v1/auth/login", "POST"), ("/api/v1/auth/logout", "POST"), ("/api/v1/auth/me", "GET"),
     ("/api/v1/agents", "POST"), ("/api/v1/agents", "GET"), ("/api/v1/agents/{agent_id}", "GET"),
@@ -22,6 +23,9 @@ APPROVED_ROUTES: set[tuple[str, str]] = {
     ("/api/v1/services/{service_id}/endpoints", "POST"), ("/api/v1/services/{service_id}/endpoints", "GET"),
     ("/api/v1/services/{service_id}/endpoints/{endpoint_id}", "GET"),
     ("/api/v1/services/{service_id}/endpoints/{endpoint_id}", "PATCH"),
+    ("/api/v1/policies", "POST"), ("/api/v1/policies", "GET"),
+    ("/api/v1/policies/{policy_id}", "GET"), ("/api/v1/policies/{policy_id}", "PATCH"),
+    ("/api/v1/policies/{policy_id}/disable", "POST"), ("/api/v1/policies/{policy_id}/enable", "POST"),
 }
 DOC_ROUTES = {("/docs", "GET"), ("/docs/oauth2-redirect", "GET"), ("/redoc", "GET"), ("/openapi.json", "GET")}
 
@@ -68,8 +72,11 @@ def test_docs_routes_appear_only_when_enabled(set_env):
         ("POST", "/api/v1/tokens"),
         ("POST", "/api/v1/consent"),
         ("POST", "/api/v1/reset"),
-        ("GET", "/api/v1/policies"),
-        ("POST", "/api/v1/policies"),
+        ("POST", "/api/v1/policies/evaluate/now"),
+        ("POST", "/api/v1/evaluate"),
+        ("POST", "/api/v1/authorize"),
+        ("POST", "/api/v1/decisions"),
+        ("GET", "/api/v1/policy-revisions"),
         ("POST", "/api/v1/approvals"),
         ("GET", "/api/v1/audit"),
         ("GET", "/api/v1/audit-events"),
@@ -102,4 +109,4 @@ def test_approved_routes_never_offer_hard_deletes_or_public_management(set_env):
     routes = route_set(build(set_env))
     assert not [r for r in routes if r[1] in ("DELETE", "PUT")]
     first_segments = {path.split("/")[3] for path, _ in routes if path.startswith("/api/v1/")}
-    assert first_segments == {"auth", "agents", "services"}
+    assert first_segments == {"auth", "agents", "services", "policies"}

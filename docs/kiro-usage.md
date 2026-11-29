@@ -159,3 +159,52 @@ This file records actual Kiro-assisted work. It is written from what was done in
 - Concurrent lifecycle transitions beyond the row lock design (no race test was written).
 - Login timing equalization is by design (one Argon2 verification per attempt), not measured.
 - Behavior with several Uvicorn workers (the limiter is per process).
+
+## Deterministic policy engine specification (04-policy-engine)
+
+### Process
+1. Kiro reviewed the steering documents, Specifications 01 to 03 and the repository, wrote requirements, design and tasks, and implemented tasks 1 to 10 in order, running tests after each. The owner pre-approved routine decisions. The host `sed` is BSD, so edits used Python.
+
+### Decisions
+- **Pure core:** definition parsing is hand-written (no Pydantic) so the evaluator and its parser import only the standard library. A test inspects imports and forbidden calls.
+- **Operation-grouped policies:** a policy's rules apply to every targeted operation, so each rule's fields must be valid for all of them. The demonstration policies are split by operation group. No per-rule operation filter was added, to keep the rule shape the owner specified.
+- **Evaluation errors deny the whole request.** Skipping a rule that cannot be evaluated could skip a deny. Authors guard conditions by ordering them.
+- **Delegation and task are hard boundaries**, not rules, and have no defaults, so a caller cannot omit them and appear unrestricted. Delegated agents always require verified delegation. Independent agents never do.
+- **`value_from` is limited to trusted fields**, so agent-controlled values cannot be used as the authoritative side of a comparison.
+- **Audit `details` column:** policy definitions are nested and larger than the flat 200 character metadata allows, so audit events gained a nullable, validated `details` JSONB (size, depth and forbidden-key checks at every depth). Full definitions at each version replace a revision table.
+- **`created_by` is nullable** (null for the system seed), with an organization-scoped composite foreign key.
+- **Optimistic concurrency:** `expected_version` plus `SELECT ... FOR UPDATE`. No-op updates return the policy unchanged with no version bump or audit event. Enabling an enabled policy returns 409.
+- **Error envelope** gained an optional `detail` string for safe structural locations. It is additive and absent from other errors.
+- **Seed** creates the two agents (through `AgentService`, actor `system`) and five policies, and reports agent or policy drift with exit 3. Disabled state is not drift. Seeded agents remain in development data. Tests use unique tenants and never delete development records.
+
+### Defects found by verification
+- The pure-module test first used substring searches and flagged the word "logging" in a docstring, then flagged `re.compile`. It now inspects the syntax tree.
+- A test helper that builds conditions always included a literal value, so several `value_from` cases were invalid for the wrong reason. Corrected with a dedicated helper.
+- A Specification 03 test asserted that no `policies` table exists. It now excludes `policies` from that list.
+- A deeply nested literal in a test had unbalanced braces. Replaced by a loop.
+- No defect was found in the evaluator or services themselves by the tests. Mutation checks (below) were run to confirm the property tests can fail.
+
+### Validation results (actual, 2026-11-28)
+| Check | Result |
+|---|---|
+| Warden backend (548 unit + 206 integration), `backend-tools` | 754 passed |
+| Warden unit tests in the normal `backend` service | 548 passed |
+| MerchantHub | 91 passed |
+| Property tests (Hypothesis, 200 examples each, 8 properties) | passed |
+| Mutation checks of the evaluator: boundaries ignored; review counted as allow; policy sorting removed; allow overriding deny | each caught by the matching property test |
+| Mutation: evaluation errors ignored | not caught by the property tests (covered by unit tests on the reason code, not re-run against the mutation) |
+| Migration 0005 on development database | head is `0005` |
+| Downgrade 0005 to 0004 to 0002 to 0001, then upgrade | passed (integration test) |
+| Seed run twice on the development database | 7 created, then 7 unchanged, 0 drift, exit 0 |
+| Development data after seeding | 2 agents, 5 enabled policies at version 1 with null creator, 0 credentials |
+| Through the Vite proxy: list without a session | 401 |
+| After login: list | 5 policies |
+| Stale-version PATCH | 409 `version_conflict` |
+| No-op PATCH | 200, version still 1 |
+| `POST /api/v1/policies/evaluate` | 405 |
+
+### Not verified
+- Behavior under several Uvicorn workers, and the policy loader at scale (no performance test).
+- Concurrent mutation tests used 6 parallel PATCH requests on one policy, one run. No randomized race testing.
+- The gateway integration (context construction from real requests and upstream context) does not exist yet. The context models and boundaries were designed from the steering invariants, and will need adjusting if the gateway needs different inputs.
+- No browser or UI check, because there is no policy UI.

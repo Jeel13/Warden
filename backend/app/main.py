@@ -14,6 +14,7 @@ from app.identity.ratelimit import LoginRateLimiter
 from app.services.router import router as registry_router
 from app.identity.router_agents import router as agents_router
 from app.identity.router_auth import router as auth_router
+from app.policies.router import router as policies_router
 
 
 def create_app(settings: Settings | None = None, engine: AsyncEngine | None = None) -> FastAPI:
@@ -47,5 +48,6 @@ def create_app(settings: Settings | None = None, engine: AsyncEngine | None = No
     app.include_router(auth_router)
     app.include_router(agents_router)
     app.include_router(registry_router)
+    app.include_router(policies_router)
     app.add_middleware(RequestContextMiddleware)
     return app

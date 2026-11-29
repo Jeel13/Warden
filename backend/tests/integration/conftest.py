@@ -168,3 +168,61 @@ async def issue_credential(tenant: Tenant, agent_id: str, **body) -> dict:
     r = await tenant.post(f"/api/v1/agents/{agent_id}/credentials", body)
     assert r.status_code == 201, r.text
     return r.json()
+
+
+# ---------------------------------------------------------------------------------------------
+# Policy helpers: a tenant with a registered MerchantHub-like service, two agents and endpoints
+# ---------------------------------------------------------------------------------------------
+SERVICE_AUTH = {"type": "bearer", "secret_ref": "env:MERCHANTHUB_SERVICE_CREDENTIAL"}
+ORDER_CTX = {"resource_type": "order", "id_param": "order_id", "context_path": "/internal/context/orders/{order_id}"}
+REFUND_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["amount_cents", "currency"],
+    "properties": {"amount_cents": {"type": "integer", "minimum": 1, "maximum": 100000000},
+                   "currency": {"type": "string", "enum": ["USD"]}},
+}
+ENDPOINTS = [
+    ("products.read", "GET", "/products", None, None),
+    ("orders.read", "GET", "/orders/{order_id}", ORDER_CTX, None),
+    ("orders.refund", "POST", "/orders/{order_id}/refund", ORDER_CTX, REFUND_SCHEMA),
+    ("orders.delete", "DELETE", "/orders/{order_id}", ORDER_CTX, None),
+]
+
+
+@dataclass
+class PolicyWorld:
+    tenant: Tenant
+    service_id: str
+    scout: dict
+    assistant: dict
+
+
+async def build_world(tenant: Tenant, settings) -> PolicyWorld:
+    r = await tenant.post("/api/v1/services", {
+        "name": "MerchantHub", "slug": "merchanthub", "upstream_base_url": settings.merchanthub_base_url,
+        "auth_config": SERVICE_AUTH})
+    assert r.status_code == 201, r.text
+    service_id = r.json()["id"]
+    for op, method, template, ctx_, schema in ENDPOINTS:
+        body = {"operation_id": op, "method": method, "path_template": template, "risk_level": "low"}
+        if ctx_:
+            body["resource_context"] = ctx_
+        if schema:
+            body["request_schema"] = schema
+        assert (await tenant.post(f"/api/v1/services/{service_id}/endpoints", body)).status_code == 201
+    scout = await register_agent(tenant, "independent")
+    assistant = await register_agent(tenant, "delegated")
+    return PolicyWorld(tenant, service_id, scout, assistant)
+
+
+def policy_body(world: PolicyWorld, agent=None, ops=("products.read",), rules=None, name=None, **extra) -> dict:
+    return {
+        "service_id": world.service_id, "name": name or f"policy-{uuid.uuid4().hex[:8]}",
+        "target": {"agent_ids": [(agent or world.scout)["id"]], "operation_ids": list(ops)},
+        "rules": rules if rules is not None else [{"id": "open", "effect": "allow", "conditions": []}],
+        **extra,
+    }
+
+
+@pytest.fixture
+async def world(make_tenant, settings):
+    return await build_world(await make_tenant(), settings)

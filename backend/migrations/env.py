@@ -10,6 +10,7 @@ from app.services import models as service_models  # noqa: F401
 from app.audit import models as audit_models  # noqa: F401
 from app.identity import models as identity_models  # noqa: F401
 from app.policies import models as policy_models  # noqa: F401
+from app.gateway import models as gateway_models  # noqa: F401
 
 target_metadata = Base.metadata
 

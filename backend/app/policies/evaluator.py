@@ -7,9 +7,7 @@ Hard boundaries run first and independently of policy rules, so no rule can wide
 
 from collections.abc import Iterable
 
-from app.policies.context import (
-    BOUNDARY_ORDER, Applicability, AuthorizationContext, BoundaryKind, validate_context,
-)
+from app.policies.context import Applicability, AuthorizationContext, BoundaryKind, validate_context
 from app.policies.domain import (
     Condition, Decision, DecisionKind, Effect, MatchedRule, Operator, Policy, Rule,
 )
@@ -49,21 +47,26 @@ def _deny(code: str, matched: tuple[MatchedRule, ...] = ()) -> Decision:
 
 def _hard_boundary_failure(ctx: AuthorizationContext) -> str | None:
     present = {b.kind: b.satisfied for b in ctx.boundaries}
-    required = {BoundaryKind.ORGANIZATION, BoundaryKind.AGENT_SCOPE}
-    if ctx.delegation.applicability is Applicability.REQUIRED:
-        required.add(BoundaryKind.CUSTOMER_ENTITLEMENT)
-    if not required <= present.keys():
+    if not {BoundaryKind.ORGANIZATION, BoundaryKind.AGENT_SCOPE} <= present.keys():
         return "boundary_missing"
-    for kind in BOUNDARY_ORDER:
-        if kind in present and present[kind] is not True:
+    for kind in (BoundaryKind.ORGANIZATION, BoundaryKind.AGENT_SCOPE):
+        if present[kind] is not True:
             return f"boundary_{kind.value}"
 
+    # Delegation is checked before the customer-entitlement boundary, so a delegated request without
+    # verified delegation reports the precise cause instead of an unsatisfied entitlement.
     d = ctx.delegation
     if d.applicability is Applicability.REQUIRED:
         if not d.verified or not d.user_id or d.user_id != ctx.principal.delegated_user_id:
             return "delegation_required"
         if not d.operation_allowed:
             return "delegation_scope"
+    entitlement = present.get(BoundaryKind.CUSTOMER_ENTITLEMENT)
+    if entitlement is None:
+        if d.applicability is Applicability.REQUIRED:
+            return "boundary_missing"  # required for delegated agents, not applicable otherwise
+    elif entitlement is not True:
+        return f"boundary_{BoundaryKind.CUSTOMER_ENTITLEMENT.value}"  # enforced whenever it is supplied
     t = ctx.task
     if t.applicability is Applicability.REQUIRED:
         if not t.verified or not t.task_id:

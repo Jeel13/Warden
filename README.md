@@ -2,7 +2,7 @@
 
 Warden is an authorization gateway that lets external AI agents call a SaaS provider's existing REST APIs with constrained, revocable permissions. MerchantHub is a fictional demo upstream.
 
-**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication, agent credentials and a deterministic policy engine.** The Compose setup here is a **development environment**, not a production deployment configuration.
+**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication, agent credentials, a deterministic policy engine and the enforcing API gateway.** The Compose setup here is a **development environment**, not a production deployment configuration.
 
 ## Requirements
 Docker with Compose v2. Nothing else is needed on the host. No paid services and no LLM.
@@ -124,6 +124,38 @@ The engine decides **ALLOW**, **DENY** or **REVIEW** for a request, from typed c
 
 **Demonstration policies.** `seed` also registers the agents `Inventory Scout` (independent) and `Shopping Assistant` (delegated) if absent, and five policies: Inventory Scout may `products.read` and `inventory.read`; Shopping Assistant may `products.read`, may `orders.read` and `orders.tracking` for orders it owns (`resource.owner_id` equals the delegated customer), may `orders.refund` for owned orders with REVIEW above 5000 cents, and is explicitly denied `orders.delete`. Everything else is denied by default. Policies target the agents' IDs. The seed issues no credentials and creates no delegations, tasks or customers. Existing agents or policies that differ are reported as drift (exit 3) and never modified. An administrator disabling a policy is not drift. Issue a credential for a demo agent with the credentials API when you need one.
 
+## API gateway
+`/gateway/{service_slug}/{path}` (methods `GET`, `POST`, `PUT`, `PATCH`, `DELETE`) is Warden's data plane. It is served on the backend port (`http://127.0.0.1:8000`). The Vite dev server does not proxy `/gateway`.
+
+**Pipeline** (`backend/app/gateway/pipeline.py`), stopping at the first failure:
+1. Authenticate `Authorization: Bearer wda_...` with the agent authenticator. Admin cookies never count. Failures are 401 `invalid_credential`, logged to `warden.security` only (no organization is known).
+2. Record the request in `api_requests` and commit (503 and no further processing if that fails).
+3. Validate the **raw** ASGI `raw_path` bytes: ASCII, at most 640 bytes, `/gateway/<slug>/<path>` with no `%`, `\`, `;`, `?`, `#`, control characters, empty, `.` or `..` segments, or trailing slash. A missing `raw_path` or a non-empty `root_path` fails closed. The decoded path and framework path parameters are never used.
+4. Resolve the service (organization of the agent only) and the registered endpoint. Unknown and disabled services and endpoints all return the same 404. A wrong method returns 405.
+5. Validate the request: no query parameters (none are registered, so any query is 422 `invalid_query`). Operations with a `request_schema` need exactly one `Content-Type: application/json`, a body of at most 8 KiB, parsed strictly (duplicate keys, NaN and bad UTF-8 rejected) and validated against the stored subset with exact types. Operations without one reject any body. A client `Idempotency-Key` must be 16 to 64 URL-safe characters.
+6. Load the agent's enabled policies and its current status, and compute the hard boundaries from that state: organization (agent, service, endpoint and every policy in one organization) and agent scope (agent active). Delegated agents get a required, unverified delegation and an unsatisfied customer-entitlement boundary, because no verified delegation exists yet. They are denied `delegation_required` before any upstream call. Tasks are not applicable to any operation yet.
+7. Deny early, without any upstream call, if the outcome cannot depend on the resource (no applicable policy, boundary, delegation or task failure).
+8. Fetch trusted context for endpoints with a `resource_context`: `GET <configured origin><context_path>` with the service credential. The response must be a bounded JSON object whose `resource_type` and `resource_id` match the request. Ownership and attributes come only from it. A 404 is shown to the agent exactly like an unauthorized request (`no_matching_allow`). Other failures deny with `context_unavailable` or `context_invalid`.
+9. Evaluate with the deterministic engine, then persist the decision, evidence (policy IDs, versions, rule IDs, effects) and, for ALLOW, the dispatch intent (`dispatching`), with a `gateway.decision` audit event, in one transaction. If that fails nothing is sent (503).
+10. DENY returns 403 `access_denied` with `reason_code` and `explanation`. REVIEW returns 403 `approval_required` (`review_required`). No approval record is created and nothing is sent. A corrupt stored policy or unavailable dependency denies (`policy_unavailable`).
+11. ALLOW: re-check that the stored origin equals `MERCHANTHUB_BASE_URL`, render the upstream path from the registered template and validated parameters, and send the validated body (canonical JSON) with constructed headers only. No database transaction is open during the call.
+12. Record the outcome with its audit event and return the upstream status and JSON body with only `Content-Type` and `X-Request-ID` headers.
+
+**Upstream controls.** One shared `httpx.AsyncClient`: redirects off, `trust_env=False` (no proxy or certificate environment), connect and pool timeouts of 2 s, the service's `timeout_ms` for reads and writes, a wall-clock bound, at most 20 connections, response bodies capped at 64 KiB (context 16 KiB) while streaming, no `Content-Encoding`, JSON only, 3xx never followed or passed on. Outgoing headers are built from scratch: `Authorization: Bearer <MERCHANTHUB_SERVICE_CREDENTIAL>`, `Accept`, `Accept-Encoding: identity`, `User-Agent`, `X-Warden-Agent-Id`, `X-Warden-Organization-Id`, `X-Warden-Request-Id`, `Content-Type` with a body, and for mutating methods `Idempotency-Key`. That key is derived from the agent's key (namespaced by organization and agent) or the request ID, so it is stable for retries of the same request. No customer identity is sent for independent agents. Nothing is retried automatically.
+
+**Execution states** (`api_requests.execution_status`): `not_dispatched` (rejected, denied or review), `dispatching` (intent persisted, call in flight, or outcome not recorded), `confirmed_response` (a response arrived, `upstream_status` set), `failed_pre_dispatch` (provably not sent: connection refused, connect or pool timeout, origin check failed), `unknown` (sending began, then a timeout or reset). A timeout is never recorded as "not executed". If the outcome cannot be recorded, the row stays `dispatching` and the agent gets 500 `outcome_unrecorded` with `execution_status: unknown`. There is no automatic reconciliation.
+
+**Audit.** `gateway.request_rejected`, `gateway.decision` (with evidence in `details`), `gateway.executed`, `gateway.execution_failed` and `gateway.execution_unknown`, actor the agent. Credentials, cookies, the service credential and request bodies are never logged or audited. Logged paths are truncated to 200 characters.
+
+**Configuration.** `MERCHANTHUB_SERVICE_CREDENTIAL` is now required by Warden as well as MerchantHub (32+ characters, not a placeholder). It is sent only to the configured origin.
+
+**Demonstration.** `demo/agents/gateway_smoke.py` is a scripted client, not an autonomous agent. It signs in as the administrator, issues 5-minute credentials for the seeded agents, calls the gateway, revokes the credentials and prints one line per call (never the credentials):
+```sh
+set -a; . ./.env; set +a
+docker compose run --rm -e ADMIN_USERNAME -e ADMIN_PASSWORD -v "$PWD/demo/agents:/demo:ro" backend python /demo/gateway_smoke.py
+```
+Expected: Inventory Scout reads products and inventory (200) and is denied orders, order deletion and revenue (403 `no_applicable_policy`). Shopping Assistant is denied everything (403 `delegation_required`). Both get 401 after revocation.
+
 ## Tests
 Rebuild after code changes (`docker compose build`). Images copy the source and do not bind-mount it.
 ```sh
@@ -149,11 +181,13 @@ Integration tests refuse to run unless the database is `warden_test` (`APP_ENV=t
 Python dependencies are pinned in `backend/requirements.txt`, `backend/requirements-dev.txt` and `demo/merchant_hub/requirements*.txt`. The direct dependencies are listed in the `*.in` files. Node dependencies are locked in `frontend/package-lock.json` (install with `npm ci`).
 
 ## Current limitations
-- Mounted routes: health, administrator authentication, agent and credential management, registry management, policy management. There is no gateway proxy, agent-facing route, consent, delegation, task or approval endpoint yet. Nothing calls the policy engine yet, and policy changes only take effect once the gateway exists.
+- Mounted routes: health, administrator authentication, agent and credential management, registry management, policy management and the gateway. There is no consent, delegation, task or approval endpoint yet.
+- Delegated agents are always denied (`delegation_required`) until verified customer delegation exists. REVIEW decisions are 403 until an approval workflow exists.
+- The gateway supports no query parameters, no task-bound operations and no budget reservation. Unknown outcomes are recorded but not reconciled.
+- The gateway is served only on the backend port. The Vite dev server answers `/gateway/...` with the frontend page.
 - The frontend has only sign-in, sign-out and the status shell. There are no management pages.
 - Agent authentication failures are not audited yet (the gateway specification decides volume and context). Duplicate JSON keys are not rejected on administrator requests.
-- `request_schema` is stored and validated as a minimal subset, but not enforced until the gateway exists. `resource_context` and `request_schema` cannot be changed after endpoint registration.
-- The gateway must pass the raw, undecoded ASGI `raw_path` to the resolver, which rejects `%` and other unsafe characters. It must validate before any decoding or normalization, and must re-check the upstream origin at dispatch.
+- `resource_context` and `request_schema` cannot be changed after endpoint registration.
 - The login limiter is in-process and resets on restart.
 - Policies cannot target by agent type alone, use wildcards or arbitrary expressions. There is no policy simulator, no policy editor page and no separate revision table (the audit log holds the history).
 - Policies are not re-validated when an endpoint changes, because endpoints cannot be deleted and their security-sensitive fields cannot be changed through the API.

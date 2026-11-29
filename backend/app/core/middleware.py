@@ -9,6 +9,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.core.errors import error_response
 
 logger = logging.getLogger("warden.request")
+MAX_LOGGED_PATH = 200  # request paths are attacker-controlled: bound what is logged
 
 
 class RequestContextMiddleware:
@@ -59,7 +60,7 @@ class RequestContextMiddleware:
                 extra={
                     "request_id": request_id,
                     "method": scope["method"],
-                    "path": scope["path"],
+                    "path": scope["path"][:MAX_LOGGED_PATH],
                     "status": status,
                     "duration_ms": round((time.perf_counter() - started) * 1000, 2),
                 },

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 # Fields that may be attached to log records via `extra=`. Anything else is dropped,
 # so bodies, headers and query strings cannot leak by accident.
-ALLOWED_FIELDS = ("request_id", "method", "path", "status", "duration_ms", "error_type")
+ALLOWED_FIELDS = ("request_id", "method", "path", "status", "duration_ms", "error_type", "event", "reason")
 
 
 class JsonFormatter(logging.Formatter):

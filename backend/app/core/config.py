@@ -16,6 +16,7 @@ PLACEHOLDER_VALUES = frozenset(
     {"password", "changeme", "secret", "postgres", "admin", "warden", "test", "example"}
 )
 PRODUCTION_MIN_PASSWORD_LENGTH = 32
+MIN_SERVICE_CREDENTIAL_LENGTH = 32
 
 
 class AppEnv(StrEnum):
@@ -48,6 +49,8 @@ class Settings(BaseSettings):
     postgres_port: int = Field(default=5432, ge=1, le=65535)
 
     merchanthub_base_url: str = Field(min_length=1)
+    # Privileged service credential Warden presents to MerchantHub. Never logged, audited or returned.
+    merchanthub_service_credential: SecretStr
 
     admin_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
     agent_credential_default_ttl_seconds: int = Field(default=86400, ge=60)
@@ -78,6 +81,16 @@ class Settings(BaseSettings):
             return ",".join(normalize_origin(item) for item in items)
         except InvalidOrigin:
             raise ValueError("must be a comma-separated list of http(s) origins without wildcards") from None
+
+    @field_validator("merchanthub_service_credential")
+    @classmethod
+    def _service_credential_valid(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        if is_placeholder(raw):
+            raise ValueError("must not be a placeholder value")
+        if len(raw) < MIN_SERVICE_CREDENTIAL_LENGTH:
+            raise ValueError(f"must be at least {MIN_SERVICE_CREDENTIAL_LENGTH} characters")
+        return value
 
     @field_validator("postgres_password")
     @classmethod

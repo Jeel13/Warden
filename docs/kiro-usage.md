@@ -208,3 +208,72 @@ This file records actual Kiro-assisted work. It is written from what was done in
 - Concurrent mutation tests used 6 parallel PATCH requests on one policy, one run. No randomized race testing.
 - The gateway integration (context construction from real requests and upstream context) does not exist yet. The context models and boundaries were designed from the steering invariants, and will need adjusting if the gateway needs different inputs.
 - No browser or UI check, because there is no policy UI.
+
+## Pre-specification check: evaluator mutation "ignore evaluation errors"
+Requested after Specification 04. The mutation replaced `except _EvaluationError: return _deny("evaluation_error")` with `pass` in a throwaway container copy of `evaluator.py` (the repository file was never edited; its MD5 `4509bbf8d2a5cad4dc302dc87167aa06` was identical before and after). Running `tests/unit/test_evaluator.py` and `tests/unit/test_evaluator_properties.py` against the mutant gave **14 failed, 72 passed**: 13 evaluator unit tests (missing owner or resource, type mismatches, strict integer comparisons, `in` and `not_in`, absent fields, short-circuit guards, one unevaluable rule denying, stored policies with unsupported fields) and one property (`test_decisions_do_not_depend_on_policy_or_rule_order`). A rebuilt image with the original file then passed all 86. The mutation is detected.
+
+## API gateway specification (05-api-gateway)
+
+### Process
+1. Kiro ran the mutation check above, reviewed the steering documents, Specifications 01 to 04 and the repository, wrote requirements, design and tasks, and implemented tasks 1 to 9 in order, running tests after each. Edits used Python (BSD `sed` on the host).
+
+### Decisions
+- **Evaluator order changed** (`delegation` before `customer_entitlement`). The same checks run. Only the reported reason for a double failure changed, so a delegated agent without delegation reports `delegation_required`. Customer entitlement is now required only when delegation is required, and still enforced whenever supplied. Four regression tests cover this. All Specification 04 tests still pass.
+- **`resolve_route`** was added next to `resolve_for_service` to return the service snapshot (origin, timeout, organization) and the endpoint's organization. The pure resolver is unchanged.
+- **Boundaries from state.** `organization` compares the principal's organization with the service's, the endpoint's and every loaded policy's. `agent_scope` re-reads the agent's status at decision time. Neither is a constant.
+- **Early denial** only for resource-independent reasons (`no_applicable_policy`, `boundary_*`, `delegation_*`, `task_*`, `invalid_context`), so Inventory Scout's order requests and every delegated request cause no upstream call at all. Other early outcomes are discarded and the request proceeds to context retrieval, because a resource-less evaluation can differ from the final one.
+- **Existence is not an oracle.** A context 404 is recorded as `resource_unavailable` but returned as `no_matching_allow`, with the same explanation.
+- **No query parameters.** The registry has no query schema, so any query string is rejected (422 `invalid_query`).
+- **Upstream errors pass through.** 4xx and 5xx JSON responses are returned with their status (for example MerchantHub's 409 `refund_exceeds_balance`). 3xx, non-JSON and oversize responses become 502 `upstream_invalid_response` with `execution_status: confirmed_response`, because a response proves the call was processed.
+- **Failure classes** follow what is known about sending: connect errors and connect or pool timeouts are `failed_pre_dispatch`, everything after sending began is `unknown`.
+- **Idempotency key** for mutating methods: `wk-` plus a SHA-256 of organization, agent and the agent's key, or `wr-` plus the request ID. Both satisfy MerchantHub's key format.
+- **Authentication failures** go only to the `warden.security` logger (request ID and reason label), never to `api_requests` or `audit_events`, because no trusted organization is known.
+- **Error envelope** gained `extra` trusted fields (`reason_code`, `explanation`, `execution_status`).
+- **Compose:** `MERCHANTHUB_SERVICE_CREDENTIAL` is now in the shared Warden runtime anchor (backend, backend-tools, admin-provision) as well as `merchant-hub`. `backend-tools` waits for `merchant-hub` to be healthy so real-upstream tests can run.
+
+### Defects found by verification
+- `method_not_allowed` had no HTTP status mapping, so 405 responses turned into 500 (`KeyError`). Fixed.
+- httpx `MockTransport` responses are pre-read, so streaming them failed and every allowed request looked like an unknown outcome (504). The test double now wraps bodies as streams, as a real transport delivers them. The client itself was correct (verified separately against a socket server).
+- Test logic errors (an extra call in the existence-oracle test, a convoluted query test, the client's own `Connection: keep-alive` header counted as forwarded) were corrected. Spoofed `Connection` values are still proven absent.
+- An agent-credential check against the admin API reused the gateway client after a cookie was set on it. It now uses a fresh client.
+
+### Validation results (actual, 2026-11-29)
+| Check | Result |
+|---|---|
+| Warden backend (714 unit + 334 integration), `backend-tools`, final run after all changes | 1048 passed |
+| Warden unit tests in the normal `backend` service | 714 passed |
+| MerchantHub | 91 passed |
+| Gateway integration with instrumented upstream (`test_gateway.py`) | 63 passed |
+| Failure handling, persistence failures, network classes, origin, ASGI raw paths (`test_gateway_failures.py`) | 42 passed |
+| Raw request lines over a real Uvicorn socket (`test_gateway_socket.py`) | 10 passed. Uvicorn passed every unsafe line through unchanged and Warden returned 400 `invalid_path` itself |
+| Real Warden to MerchantHub (`test_gateway_merchanthub.py`, reads and denials only) | 4 passed |
+| Upstream client against a local socket server (`test_gateway_upstream.py`) | 17 passed, including a real 5-second-sleep timeout reported as unknown and a never-contacted redirect target |
+| Migration 0006 on the development database | head is `0006` |
+| `seed` after migration | 9 and 7 unchanged, 0 drift |
+| `demo/agents/gateway_smoke.py` against the running Compose stack | 10/10 checks passed (see table below), credentials revoked |
+| `api_requests` rows written by the demo | 8, with decisions and states matching the table |
+| `wda_` strings in backend logs, service credential in any container log | 0 and 0 |
+| `MERCHANTHUB_SERVICE_CREDENTIAL` present in running backend, merchant-hub, frontend | 1, 1, 0 |
+| MerchantHub orders after all runs | unchanged (refunded_cents 0, 0 refunds), statuses as seeded |
+| Ports | backend and frontend on 127.0.0.1 only |
+
+Demonstration output (actual):
+```
+PASS  Inventory Scout    GET /products                      200 ok, 4 items
+PASS  Inventory Scout    GET /inventory                     200 ok, 4 items
+PASS  Inventory Scout    GET /orders/1042                   403 access_denied (no_applicable_policy)
+PASS  Inventory Scout    DELETE /orders/1042                403 access_denied (no_applicable_policy)
+PASS  Inventory Scout    GET /reports/revenue               403 access_denied (no_applicable_policy)
+PASS  Shopping Assistant GET /products                      403 access_denied (delegation_required)
+PASS  Shopping Assistant GET /orders/1042                   403 access_denied (delegation_required)
+PASS  Shopping Assistant POST /orders/1042/refund           403 access_denied (delegation_required)
+PASS  Inventory Scout    GET /products after revocation     401 invalid_credential
+PASS  Shopping Assistant GET /products after revocation     401 invalid_credential
+10/10 checks passed; credentials revoked
+```
+
+### Not verified
+- Mutations against the real MerchantHub through the gateway (refund, delete) were not executed, to keep development data unchanged. They are covered with the instrumented upstream only.
+- Behavior under several Uvicorn workers and sustained load.
+- Crash recovery: a process killed between `dispatching` and the outcome leaves the row `dispatching`. This is the intended durable state, but no crash was simulated and nothing reconciles it.
+- The Vite dev server does not proxy `/gateway`. Browser access to the gateway is not a goal, and agents use the backend port.

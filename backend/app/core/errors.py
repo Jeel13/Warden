@@ -32,6 +32,17 @@ MESSAGES = {
     "invalid_policy": "The policy definition is not valid.",
     "invalid_reference": "A referenced service, agent or operation does not exist.",
     "version_conflict": "The policy was changed by someone else. Reload and try again.",
+    "invalid_path": "The request path is not valid.",
+    "invalid_query": "Query parameters are not supported.",
+    "invalid_request": "The request headers or body are not valid.",
+    "unsupported_media_type": "The content type is not supported.",
+    "payload_too_large": "The request body is too large.",
+    "access_denied": "Access denied.",
+    "approval_required": "Human approval is required for this request.",
+    "upstream_unavailable": "The upstream service is unavailable.",
+    "upstream_timeout": "The upstream service did not respond in time.",
+    "upstream_invalid_response": "The upstream response was not valid.",
+    "outcome_unrecorded": "The outcome of the request could not be recorded.",
 }
 STATUS_CODES = {404: "not_found", 405: "method_not_allowed"}
 # Reason code to HTTP status for ApiError and registry errors.
@@ -42,33 +53,46 @@ CODE_STATUS = {
     "invalid_transition": 409, "agent_not_active": 409,
     "ambiguous_route": 422, "invalid_destination": 422, "invalid_auth_config": 422,
     "invalid_policy": 422, "invalid_reference": 422, "version_conflict": 409,
+    "invalid_path": 400, "invalid_query": 422, "invalid_request": 422, "unsupported_media_type": 415,
+    "payload_too_large": 413, "access_denied": 403, "approval_required": 403, "upstream_unavailable": 502,
+    "upstream_timeout": 504, "upstream_invalid_response": 502, "outcome_unrecorded": 500,
+    "dependency_unavailable": 503, "method_not_allowed": 405,
 }
 
 
 class ApiError(Exception):
     """A deliberate, client-visible failure with a stable reason code. Messages are fixed strings."""
 
-    def __init__(self, code: str, headers: dict[str, str] | None = None, detail: str | None = None) -> None:
+    def __init__(
+        self, code: str, headers: dict[str, str] | None = None, detail: str | None = None,
+        extra: dict[str, str | None] | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.status = CODE_STATUS[code]
         self.headers = headers
+        self.extra = extra  # trusted fixed fields such as reason_code or execution_status
         self.detail = detail  # a safe, structural location such as "rules[0].conditions[1].op". Never user input.
 
 UNKNOWN_REQUEST_ID = "unknown"
 
 
-def error_body(code: str, request_id: str, detail: str | None = None) -> dict[str, Any]:
+def error_body(
+    code: str, request_id: str, detail: str | None = None, extra: dict[str, str | None] | None = None
+) -> dict[str, Any]:
     body: dict[str, Any] = {"code": code, "message": MESSAGES[code], "request_id": request_id}
     if detail is not None:
         body["detail"] = detail
+    if extra:
+        body.update(extra)
     return {"error": body}
 
 
 def error_response(
-    request_id: str, status_code: int, code: str, headers: dict[str, str] | None = None, detail: str | None = None
+    request_id: str, status_code: int, code: str, headers: dict[str, str] | None = None, detail: str | None = None,
+    extra: dict[str, str | None] | None = None,
 ) -> JSONResponse:
-    return JSONResponse(error_body(code, request_id, detail), status_code=status_code, headers=headers)
+    return JSONResponse(error_body(code, request_id, detail, extra), status_code=status_code, headers=headers)
 
 
 def _request_id(request: Request) -> str:
@@ -85,7 +109,7 @@ async def _validation_handler(request: Request, exc: RequestValidationError) -> 
 
 
 async def _api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
-    return error_response(_request_id(request), exc.status, exc.code, headers=exc.headers, detail=exc.detail)
+    return error_response(_request_id(request), exc.status, exc.code, headers=exc.headers, detail=exc.detail, extra=exc.extra)
 
 
 def install_error_handlers(app: FastAPI) -> None:

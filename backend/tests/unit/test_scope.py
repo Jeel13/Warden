@@ -11,6 +11,7 @@ FOUNDATION_ROUTES = {("/health/live", "GET"), ("/health/ready", "GET")}
 # Routes explicitly approved by specifications. Add a route here only when its specification approves it.
 # Specification 03: administrator authentication, agent identities and credentials, registry management.
 # Specification 04: policy management. There is deliberately no evaluation endpoint and no delete.
+# Specification 05: the gateway, one route for five methods. HEAD, OPTIONS and others are not served.
 APPROVED_ROUTES: set[tuple[str, str]] = {
     ("/api/v1/auth/login", "POST"), ("/api/v1/auth/logout", "POST"), ("/api/v1/auth/me", "GET"),
     ("/api/v1/agents", "POST"), ("/api/v1/agents", "GET"), ("/api/v1/agents/{agent_id}", "GET"),
@@ -26,6 +27,9 @@ APPROVED_ROUTES: set[tuple[str, str]] = {
     ("/api/v1/policies", "POST"), ("/api/v1/policies", "GET"),
     ("/api/v1/policies/{policy_id}", "GET"), ("/api/v1/policies/{policy_id}", "PATCH"),
     ("/api/v1/policies/{policy_id}/disable", "POST"), ("/api/v1/policies/{policy_id}/enable", "POST"),
+    ("/gateway/{service_slug}/{path:path}", "GET"), ("/gateway/{service_slug}/{path:path}", "POST"),
+    ("/gateway/{service_slug}/{path:path}", "PUT"), ("/gateway/{service_slug}/{path:path}", "PATCH"),
+    ("/gateway/{service_slug}/{path:path}", "DELETE"),
 }
 DOC_ROUTES = {("/docs", "GET"), ("/docs/oauth2-redirect", "GET"), ("/redoc", "GET"), ("/openapi.json", "GET")}
 
@@ -65,8 +69,12 @@ def test_docs_routes_appear_only_when_enabled(set_env):
 @pytest.mark.parametrize(
     "method,path",
     [
-        ("GET", "/gateway/merchanthub/orders/1"),
-        ("POST", "/gateway/merchanthub/orders/1/refund"),
+        ("GET", "/gateway"),
+        ("GET", "/gateway/"),
+        ("GET", "/api/v1/gateway/merchanthub/products"),
+        ("POST", "/api/v1/requests"),
+        ("GET", "/api/v1/api-requests"),
+        ("POST", "/api/v1/approvals/x/approve"),
         ("GET", "/api/v1/organizations"),
         ("POST", "/api/v1/admin/login"),
         ("POST", "/api/v1/tokens"),
@@ -100,13 +108,14 @@ async def test_future_endpoints_return_404_envelope(set_env, method, path):
 
 
 def test_no_later_specification_route_prefix_is_mounted(set_env):
-    forbidden = ("/gateway", "/internal", "/admin", "/reset", "/seed")
+    forbidden = ("/internal", "/admin", "/reset", "/seed")
     paths = {path for path, _ in route_set(build(set_env, DOCS_ENABLED="true"))}
     assert not [p for p in paths if p.startswith(forbidden)]
+    assert {p for p in paths if p.startswith("/gateway")} == {"/gateway/{service_slug}/{path:path}"}
 
 
 def test_approved_routes_never_offer_hard_deletes_or_public_management(set_env):
     routes = route_set(build(set_env))
-    assert not [r for r in routes if r[1] in ("DELETE", "PUT")]
+    assert not [r for r in routes if r[1] in ("DELETE", "PUT") and not r[0].startswith("/gateway/")]
     first_segments = {path.split("/")[3] for path, _ in routes if path.startswith("/api/v1/")}
     assert first_segments == {"auth", "agents", "services", "policies"}

@@ -362,3 +362,43 @@ def test_decision_objects_are_immutable():
     d = decide([policy([allow("a")])])
     with pytest.raises(Exception):
         d.kind = DENY  # type: ignore[misc]
+
+
+# ------------------------------------------------------------------ delegation is checked before the entitlement boundary
+UNVERIFIED = DelegationContext(REQ, False, None, False)
+ENT_FALSE = HardBoundary(BoundaryKind.CUSTOMER_ENTITLEMENT, False)
+
+
+@pytest.mark.parametrize(
+    "boundaries",
+    [BOUNDS + (ENT_FALSE,), BOUNDS],  # entitlement unsatisfied, or not supplied at all
+)
+def test_delegated_request_without_verified_delegation_reports_the_precise_cause(boundaries):
+    from app.policies.context import Principal
+    c = context(agent_type="delegated", boundaries=boundaries)
+    c = type(c)(principal=Principal("org-1", AGENT, "c", "delegated", None), action=c.action, resource=c.resource,
+                request=c.request, boundaries=boundaries, delegation=UNVERIFIED, task=c.task)
+    d = evaluate(ALLOW_ALL, c)
+    assert codes(d) == (DENY, "delegation_required") and d.matched == ()
+
+
+def test_unverified_delegation_denies_even_with_a_satisfied_entitlement_and_allow_all():
+    from app.policies.context import Principal
+    c = context(agent_type="delegated")
+    c = type(c)(principal=Principal("org-1", AGENT, "c", "delegated", None), action=c.action, resource=c.resource,
+                request=c.request, boundaries=BOUNDS + (ENTITLEMENT,), delegation=UNVERIFIED, task=c.task)
+    assert codes(evaluate(ALLOW_ALL, c)) == (DENY, "delegation_required")
+
+
+def test_organization_and_agent_scope_still_win_over_delegation_failures():
+    from app.policies.context import Principal
+    c = context(agent_type="delegated")
+    broken = (HardBoundary(BoundaryKind.ORGANIZATION, False), BOUNDS[1], ENT_FALSE)
+    c = type(c)(principal=Principal("org-1", AGENT, "c", "delegated", None), action=c.action, resource=c.resource,
+                request=c.request, boundaries=broken, delegation=UNVERIFIED, task=c.task)
+    assert codes(evaluate(ALLOW_ALL, c)) == (DENY, "boundary_organization")
+
+
+def test_entitlement_is_not_required_for_independent_agents_but_enforced_when_supplied():
+    assert codes(decide(ALLOW_ALL, boundaries=BOUNDS)) == (ALLOW, "allowed")
+    assert codes(decide(ALLOW_ALL, boundaries=BOUNDS + (ENT_FALSE,))) == (DENY, "boundary_customer_entitlement")

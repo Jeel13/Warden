@@ -50,6 +50,7 @@ MESSAGES = {
     "idempotency_key_required": "An Idempotency-Key header is required for this operation.",
     "duplicate_request": "This request was already submitted with the same idempotency key.",
     "idempotency_key_conflict": "The idempotency key was already used for a different request.",
+    "approval_invalidated": "The approval is no longer valid for execution.",
 }
 STATUS_CODES = {404: "not_found", 405: "method_not_allowed"}
 # Reason code to HTTP status for ApiError and registry errors.
@@ -66,6 +67,7 @@ CODE_STATUS = {
     "dependency_unavailable": 503, "method_not_allowed": 405,
     "invalid_grant": 400, "entitlement_insufficient": 409, "scope_exceeded": 422, "invalid_scope": 422,
     "idempotency_key_required": 422, "duplicate_request": 409, "idempotency_key_conflict": 409,
+    "approval_invalidated": 409,
 }
 
 

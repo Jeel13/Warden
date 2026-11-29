@@ -276,22 +276,23 @@ async def test_allow_with_context_forwards_the_validated_request(gw, gworld, eng
     assert (row.decision, row.reason_code, row.execution_status, row.operation_id) == ("ALLOW", "allowed", "confirmed_response", "orders.read")
 
 
-async def test_review_is_a_403_that_never_dispatches_and_creates_no_approval(gw, gworld, engine):
+async def test_review_is_a_202_pending_approval_that_never_dispatches(gw, gworld, engine):
+    # Specification 07: REVIEW now creates a pending approval (202). It still never dispatches anything.
     r = await call(gw, gworld, "ops", "POST", "/orders/1042/refund", json={"amount_cents": 5001, "currency": "USD"})
-    assert r.status_code == 403 and error_of(r)["code"] == "approval_required" and error_of(r)["reason_code"] == "review_required"
+    assert r.status_code == 202 and r.json()["status"] == "pending" and r.json()["reason_code"] == "review_required"
     assert gw.double.business_calls == []
     (row,) = await requests_for(engine, gworld)
-    assert (row.decision, row.reason_code, row.execution_status, row.error_code) == ("REVIEW", "review_required", "not_dispatched", "approval_required")
+    assert (row.decision, row.reason_code, row.execution_status) == ("REVIEW", "review_required", "not_dispatched")
     assert row.evidence and {e["effect"] for e in row.evidence} == {"allow", "review"}
     async with engine.connect() as c:
-        tables = {x[0] for x in await c.execute(text("select tablename from pg_tables where schemaname='public'"))}
-    assert "approvals" not in tables
+        approvals = (await c.execute(text("select status, api_request_id from approvals where organization_id = :o"), {"o": gworld.tenant.org_id})).all()
+    assert [(a.status, a.api_request_id) for a in approvals] == [("pending", row.id)]
     assert gworld.policies["ops-refund"]["id"] not in r.text  # evidence is recorded, not returned
 
 
 async def test_the_review_threshold_is_exact(gw, gworld):
     assert (await call(gw, gworld, "ops", "POST", "/orders/1042/refund", json={"amount_cents": 5000, "currency": "USD"})).status_code == 200
-    assert (await call(gw, gworld, "ops", "POST", "/orders/1042/refund", json={"amount_cents": 5001, "currency": "USD"})).status_code == 403
+    assert (await call(gw, gworld, "ops", "POST", "/orders/1042/refund", json={"amount_cents": 5001, "currency": "USD"})).status_code == 202
     assert len(gw.double.business_calls) == 1
 
 
@@ -338,7 +339,7 @@ async def test_policy_changes_apply_to_the_next_request_with_versions_in_evidenc
                 {"id": "large", "effect": "review", "conditions": [{"field": "request.body.amount_cents", "op": "gt", "value": 1000}]}]
     assert (await gworld.tenant.patch(f"/api/v1/policies/{pol['id']}", {"expected_version": 1, "rules": stricter})).status_code == 200
     r = await call(gw, gworld, "ops", "POST", "/orders/1042/refund", json={"amount_cents": 3000, "currency": "USD"})
-    assert r.status_code == 403 and error_of(r)["code"] == "approval_required"
+    assert r.status_code == 202 and r.json()["status"] == "pending"
     rows = await requests_for(engine, gworld)
     assert [(x.decision, {e["policy_version"] for e in x.evidence}) for x in rows] == [("ALLOW", {1}), ("REVIEW", {2})]
 

@@ -13,7 +13,8 @@ FOUNDATION_ROUTES = {("/health/live", "GET"), ("/health/ready", "GET")}
 # Specification 04: policy management. There is deliberately no evaluation endpoint and no delete.
 # Specification 05: the gateway, one route for five methods. HEAD, OPTIONS and others are not served.
 # Specification 06: agent control APIs (delegation requests, code exchange, task grants), customer sign-in and
-# consent, and administrator delegation and task views. No consent or approval execution beyond that.
+# consent, and administrator delegation and task views.
+# Specification 07: administrator approval list, detail and decisions, and the agent's own approval status.
 APPROVED_ROUTES: set[tuple[str, str]] = {
     ("/api/v1/auth/login", "POST"), ("/api/v1/auth/logout", "POST"), ("/api/v1/auth/me", "GET"),
     ("/api/v1/agents", "POST"), ("/api/v1/agents", "GET"), ("/api/v1/agents/{agent_id}", "GET"),
@@ -43,6 +44,9 @@ APPROVED_ROUTES: set[tuple[str, str]] = {
     ("/api/v1/delegations", "GET"), ("/api/v1/delegations/{delegation_id}", "GET"),
     ("/api/v1/delegations/{delegation_id}/revoke", "POST"),
     ("/api/v1/task-grants", "GET"), ("/api/v1/task-grants/{task_id}", "GET"), ("/api/v1/task-grants/{task_id}/revoke", "POST"),
+    ("/api/v1/approvals", "GET"), ("/api/v1/approvals/{approval_id}", "GET"),
+    ("/api/v1/approvals/{approval_id}/approve", "POST"), ("/api/v1/approvals/{approval_id}/reject", "POST"),
+    ("/api/v1/agent/approvals/{approval_id}", "GET"),
 }
 DOC_ROUTES = {("/docs", "GET"), ("/docs/oauth2-redirect", "GET"), ("/redoc", "GET"), ("/openapi.json", "GET")}
 
@@ -87,7 +91,6 @@ def test_docs_routes_appear_only_when_enabled(set_env):
         ("GET", "/api/v1/gateway/merchanthub/products"),
         ("POST", "/api/v1/requests"),
         ("GET", "/api/v1/api-requests"),
-        ("POST", "/api/v1/approvals/x/approve"),
         ("GET", "/api/v1/organizations"),
         ("POST", "/api/v1/admin/login"),
         ("POST", "/api/v1/tokens"),
@@ -98,13 +101,15 @@ def test_docs_routes_appear_only_when_enabled(set_env):
         ("POST", "/api/v1/authorize"),
         ("POST", "/api/v1/decisions"),
         ("GET", "/api/v1/policy-revisions"),
-        ("POST", "/api/v1/approvals"),
         ("GET", "/api/v1/audit"),
         ("GET", "/api/v1/audit-events"),
         ("PUT", "/api/v1/delegation"),
         ("POST", "/api/v1/tasks"),
         ("POST", "/api/v1/approvals/x/execute"),
         ("POST", "/api/v1/agent/approvals"),
+        ("POST", "/api/v1/agent/approvals/x/approve"),
+        ("POST", "/api/v1/approvals/x/retry"),
+        ("POST", "/api/v1/approvals/x/reopen"),
         ("POST", "/api/v1/customer/register"),
         ("POST", "/api/v1/customer/password-reset"),
         ("POST", "/api/v1/oauth/token"),
@@ -138,4 +143,4 @@ def test_approved_routes_never_offer_hard_deletes_or_public_management(set_env):
     routes = route_set(build(set_env))
     assert not [r for r in routes if r[1] in ("DELETE", "PUT") and not r[0].startswith("/gateway/")]
     first_segments = {path.split("/")[3] for path, _ in routes if path.startswith("/api/v1/")}
-    assert first_segments == {"auth", "agents", "services", "policies", "agent", "customer", "delegations", "task-grants"}
+    assert first_segments == {"auth", "agents", "services", "policies", "agent", "customer", "delegations", "task-grants", "approvals"}

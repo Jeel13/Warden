@@ -1,4 +1,5 @@
-"""Warden to the real MerchantHub service (Compose `merchant-hub`). Reads and denials only: no development data changes."""
+"""Warden to a real MerchantHub over real HTTP: the isolated instance on `merchanthub_e2e` (same code and seed), never the
+development service. Reads and denials only."""
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -12,9 +13,13 @@ G = "/gateway/merchanthub"
 
 
 @pytest.fixture
-async def real(settings, engine, migrated_database, make_tenant):
-    app = create_app(settings, engine)  # the real upstream client, no transport override
-    world = await build_gateway_world(await make_tenant(), settings)
+async def app(hub_settings, engine, migrated_database, hub):
+    return create_app(hub_settings, engine)  # the real upstream client, no transport override, isolated hub origin
+
+
+@pytest.fixture
+async def real(app, hub_settings, make_tenant):
+    world = await build_gateway_world(await make_tenant(), hub_settings)
     async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://localhost") as client:
         yield client, world
 

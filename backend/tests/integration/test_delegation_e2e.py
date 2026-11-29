@@ -57,7 +57,15 @@ async def test_the_scripted_delegated_demonstration(warden, hub, engine, monkeyp
     assert code == 0, out.getvalue()
     assert hub.passwords["customer_001"] not in out.getvalue() and "wda_" not in out.getvalue() and "wdc_" not in out.getvalue()
     refunds = await hub.sql("select order_id, amount_cents from refunds order by created_at")
-    assert [tuple(r) for r in refunds] == [(1042, 2500), (1042, 2000)]  # exactly the two allowed refunds executed
+    # Exactly the allowed refunds and the one approved refund executed; rejected, expired and invalidated approvals never did.
+    assert [tuple(r) for r in refunds] == [(1042, 2500), (1042, 7500), (1042, 2000), (1043, 1000)]
     async with engine.connect() as c:
         rows = (await c.execute(text("select status, count(*) from budget_reservations where organization_id = :o group by 1"), {"o": tenant.org_id})).all()
-    assert dict(rows) == {"consumed": 2}
+    assert dict(rows) == {"consumed": 4}  # pending, rejected and invalidated approvals reserved nothing
+    async with engine.connect() as c:
+        approvals = (await c.execute(text("select status, coalesce(status_reason, ''), count(*) from approvals where organization_id = :o "
+                                          "group by 1, 2 order by 1, 2"), {"o": tenant.org_id})).all()
+    assert [tuple(a) for a in approvals] == [
+        ("executed", "", 1), ("expired", "expired", 1), ("invalidated", "budget_exceeded", 1),
+        # A revoked or completed task, and a revoked delegation, all revoke the stored credential first.
+        ("invalidated", "credential_revoked", 3), ("invalidated", "policy_changed", 1), ("rejected", "", 1)]

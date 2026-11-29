@@ -16,6 +16,7 @@ from app.identity.authenticator import AgentPrincipal, principal_with_purpose
 from sqlalchemy import select
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
+any_agent = principal_with_purpose("independent", "bootstrap", "delegated", "task")
 bootstrap = principal_with_purpose("bootstrap")
 delegated = principal_with_purpose("delegated")
 delegated_or_task = principal_with_purpose("delegated", "task")
@@ -100,3 +101,16 @@ async def complete_task_grant(request: Request, task_id: uuid.UUID, principal: A
 
 def _jsonable(d: dict) -> dict:
     return {k: (v.isoformat() if hasattr(v, "isoformat") else str(v) if isinstance(v, uuid.UUID) else v) for k, v in d.items()}
+
+
+@router.get("/approvals/{approval_id}")
+async def read_approval(request: Request, approval_id: uuid.UUID, principal: AgentPrincipal = Depends(any_agent)):
+    """The original agent only; for delegated approvals only a credential of the same delegation (never bootstrap)."""
+    from app.approvals.models import Approval
+    from app.approvals.views import agent_view
+    async with transaction(request) as session:
+        a = await session.scalar(select(Approval).where(
+            Approval.id == approval_id, Approval.organization_id == principal.organization_id, Approval.agent_id == principal.agent_id))
+        if a is None or (a.delegation_id is not None and principal.delegation_id != a.delegation_id):
+            raise ApiError("not_found")
+        return await agent_view(session, a)

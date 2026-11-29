@@ -364,3 +364,115 @@ PASS  Inventory Scout (independent): GET /products            200 ok
 - A process crash between reservation and outcome (the `reserved` state is covered by the outcome-persistence failure test, not a real crash).
 - Multiple Warden workers. Row locks serialize across connections, but only one process was tested.
 - The delegation-budget denial at reservation time is covered by `test_new_tasks_never_replenish_the_delegation_budget` (with an enlarged order total in the isolated database), not by the scripted demo, whose order balances are the seeded ones.
+
+## Human approvals and controlled execution (07-human-approvals)
+
+### Process
+1. Before writing the specification, Kiro verified Specification 06 with new regression tests (`test_spec06_verification.py`, 8 tests) covering:
+   - concurrent code polling;
+   - binding of code delivery to the initiating credential;
+   - cross-task idempotency;
+   - reservation revalidation;
+   - single settlement;
+   - unaffected independent agents.
+2. Kiro wrote requirements, design and tasks (revised estimate 5 to 6 hours, recorded in `design.md`) and implemented tasks 1 to 9 in order, with tests after each.
+
+### Specification 06 verification findings
+- **Defect: idempotency scope included the task.** A retry of the same logical refund (same agent, delegation, operation and client key) under a new task was executed again. The scope is now organization, agent, delegation, operation and client key (`app/gateway/delegated.py::idempotency_scope`).
+- **Hardening: settlement locking.** Settlement now locks the delegation, then the task, then re-reads the reservation `FOR UPDATE` with `populate_existing`, and settles at most once. A test settles the same reservation concurrently and checks the counters move once.
+- Polling, delivery binding, reservation revalidation and independent agents behaved as specified. No change was needed there.
+
+### Decisions
+- **Approval execution creates a separate `api_requests` row** (`execution_request_id`). The original REVIEW row is never rewritten. Reservations reference the execution request.
+- **Pipeline:** `_run` was split into `_authorize` (parse, resolve, controls, validation, evaluation, eligibility), then either `_create_approval` (REVIEW) or `_enforce` plus `_dispatch` (ALLOW). Approval execution calls the same `_authorize` with the stored request. There is no second engine.
+- **Policy snapshot:** a new pure helper `applicable_policy_versions` in `app/policies/evaluator.py` lists the applicable policy IDs and versions. The evaluator's decision logic is unchanged.
+- **Binding hash** over:
+  - organization, agent, credential, delegation and task;
+  - service, endpoint, operation and method;
+  - the stored request, the idempotency scope, the policy snapshot and the review requirements.
+
+  Execution recomputes it, and a mismatch invalidates the approval with `integrity`.
+- **Invalidation rules:**
+  - a changed policy snapshot gives `policy_changed`;
+  - a current DENY uses its own reason code;
+  - review requirements that are not a subset of the approved ones give `review_changed`.
+- **Lock order:** approval, then delegation, then task for the claim. Direct reservations keep delegation, then task.
+- **Outcome mapping:**
+  - consumed or 2xx gives `executed`;
+  - released gives `failed`;
+  - a non-2xx response to a non-mutating method gives `failed`;
+  - anything else gives `unknown`.
+
+  An outcome that cannot be recorded leaves the approval `executing`. `executing` and `unknown` are never reclaimed.
+- **Agent status view** omits the deciding administrator and the note. For delegated approvals it requires the same delegation, so bootstrap credentials get 404.
+- **Test isolation:** the shared integration `app` fixture now uses an upstream transport that refuses every request. Tests that need an upstream must override it (see the defects below).
+
+### Defects found by verification
+- **A test run mutated the development MerchantHub.** An early version of `test_approvals.py` used the administrator client from the shared `app` fixture, whose upstream was the real Compose `merchant-hub:9000`. The approve call therefore sent a real refund of 7500 on order 1042 to the development dataset. It was detected because the instrumented double recorded no business calls. Fixes:
+  - the approvals tests now share one app with the double;
+  - the shared fixture refuses all upstream traffic.
+
+  The stray refund was reverted afterwards with the user's authorization (see "Corrective action" below).
+- Audit events written in one transaction share `now()`. A test that ordered them by `created_at, id` was nondeterministic, so ties are now broken by event type.
+- Table scope guards in `test_agent_authenticator.py` and `test_demo_policies.py` asserted that no `approvals` table exists. They now assert that no approval rows are created there.
+- The demo's policy edit failed on a null description in the test tenant. It is now null-safe.
+
+### Validation results (actual, 2026-11-29)
+| Check | Result |
+|---|---|
+| Warden backend (792 unit + 480 integration), `backend-tools`, final run | 1272 passed |
+| Warden unit tests in the normal `backend` service | 792 passed |
+| MerchantHub | 109 passed |
+| Specification 06 verification (`test_spec06_verification.py`) | 8 passed |
+| Approvals with the instrumented upstream (`test_approvals.py`) | 29 passed. Covers creation without dispatch; idempotent and concurrent creation; execution exactly once; concurrent approve/approve and approve/reject; rejection; expiry; replacement parameters refused; tampering; CSRF and organization isolation; listing; policy change; new DENY; authority and context changes; no-effect failure; unknown never reclaimed; unrecorded outcome; claim failure; agent status access |
+| Delegated approvals with the real MerchantHub on `merchanthub_e2e` (`test_delegated_approvals.py`) | 19 passed. Covers one consumed reservation per execution; two pending approvals for one task operation; 3 concurrent approvals (1 executed, 2 invalidated, 1 refund); direct and approval execution sharing the budget; 6 authority-ending changes; entitlement and ownership changes; status access (404 for bootstrap and other agents); unknown outcome (retained); MerchantHub 409 (released, `failed`) |
+| Scripted demonstration (`test_delegation_e2e.py`) | 68/68 checks. Refunds on `merchanthub_e2e`: 2500, 7500 and 2000 on order 1042, and 1000 on order 1043. 4 consumed reservations. Approvals: 1 executed, 1 rejected, 1 expired, 5 invalidated (3 `credential_revoked`, 1 `policy_changed`, 1 `budget_exceeded`) |
+| Development migration | `alembic current` = `0008 (head)` |
+| Development seed | everything unchanged |
+| Specification 05 smoke script | 10/10 |
+| Frontend | type check and build pass. Through the Vite server: page 200, `/api/v1/approvals` anonymous 401, signed in 200 |
+
+Notes on the demonstration:
+- "refund 12000 (over the task limit)" is still 403, but its reason is now `budget_exceeded`, not `amount_limit_exceeded`. The delegation budget is checked first, and it already has 10000 used after the approved 7500.
+- Revoking or completing a task, and revoking a delegation, revoke the stored credential. The approval is therefore invalidated as `credential_revoked`, the first check that fails.
+
+### Not verified
+- The Approvals page in a real browser. Only the type check, the build and HTTP requests through the Vite server were run.
+- A process crash during `executing`. That state is covered by the outcome-persistence failure test, not a real crash.
+- Multiple Warden processes approving concurrently. Row locks serialize across connections, but only one process was tested.
+- Approval expiry capped by credential expiry. The task-capped case is tested, and the credential cap uses the same `min()`.
+
+### Corrective action: accidental refund on the development MerchantHub (authorized by the user)
+**Target.** The development `merchant-hub` service is configured with `MERCHANTHUB_DB_NAME=merchanthub` on host `db`. The restore ran in that database (`current_database() = merchanthub`). The isolated databases `merchanthub_e2e` and `merchanthub_test`, and Warden's databases, were not touched.
+
+**Identification.**
+- **The refund:** the development MerchantHub held exactly one refund, `59f6b1f2-67f1-4544-955a-a1623c1855e6`: order 1042, 7500 USD, no reason, created 2026-11-29 17:21:53.990 UTC.
+- **The matching request:** its request log (which starts at container start, 16:49:28) has exactly one successful `POST /orders/1042/refund 201`, at 17:21:53.995. The other seven refund attempts, all on 1042, returned 409 and changed nothing.
+- **The source:** the development Warden recorded no `api_requests` in that window, so the call came from the test process. The baseline before Specification 07 was 0 refunds.
+- **Before the restore:** order 1042 was `delivered`, total 12000, refunded 7500, so 4500 refundable.
+
+**Restore.**
+- **Backup:** the refund and order rows were saved to `/tmp/warden-merchanthub-1042-backup-20261129113719.json`, outside the repository.
+- **Transaction:** one guarded transaction ran in the development database. It aborted unless the database was `merchanthub` and exactly one refund existed. It deleted that refund by ID, order, amount and creation time, and set order 1042's `refunded_cents` from 7500 to 0. That update was conditioned on total 12000, refunded 7500 and status `delivered`. Each statement had to affect exactly one row.
+- **Left alone:** nothing else was changed. No reset, no other rows, and Warden's request records and audit events are intact (40 `api_requests`, 106 `audit_events` in the development Warden).
+
+**Result.** Order 1042: `delivered`, total 12000, refunded 0, refundable 12000. The refunds table is empty. Orders 1043, 2045 and 2046 and the 2 customers are unchanged.
+
+**Isolation audit and fixes.** Before this change, integration tests could still reach the development MerchantHub in two ways:
+- **`test_gateway_merchanthub.py` (Specification 05) by design:** it read products, inventory and orders, and sent `DELETE /orders/1042` through Warden, relying on Warden to deny the deletes. Its earlier runs appear in the development MerchantHub log.
+- **Default-upstream apps:** applications built without a transport override (`test_agent_authenticator.py`, `test_database.py`) pointed at the development origin, though they made no upstream calls.
+
+Changes:
+- `test_gateway_merchanthub.py` now targets the isolated real MerchantHub (`merchanthub_e2e`, same code and seed, still over real HTTP).
+- A session-wide autouse fixture, `development_upstream_blocked` in `tests/integration/conftest.py`, makes httpx's real transports refuse the configured development origin (its host name and resolved addresses) before sending. This covers the shared fixture, default-upstream applications, the recording transport's inner client and ad hoc clients. The in-process isolated servers on 127.0.0.1 stay reachable.
+- The shared `app` fixture also keeps its refusing transport.
+- `test_upstream_isolation.py` proves each path. The shared fixture and a default-upstream app both yield `failed_pre_dispatch`, an ad hoc async or sync client gets `ConnectError`, and the isolated hub stays reachable.
+
+**Validation (actual).**
+| Check | Result |
+|---|---|
+| Warden backend (792 unit + 484 integration), full run | 1276 passed |
+| `test_upstream_isolation.py` and the retargeted `test_gateway_merchanthub.py` | 4 + 4 passed |
+| Development MerchantHub request log (excluding Compose health checks) before and after the full run | 71 and 71: the test suite sent it nothing |
+| Development MerchantHub data after the full run | all orders `refunded_cents` 0, 0 refunds |
+

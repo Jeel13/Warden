@@ -13,11 +13,13 @@ from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.delegation import models as _delegation_models  # noqa: F401  (registers tables referenced by foreign keys)
 from app.gateway import models as _gateway_models  # noqa: F401
+from app.approvals import models as _approval_models  # noqa: F401
 from app.gateway.pipeline import GatewayPipeline
 from app.gateway.router import router as gateway_router
 from app.gateway.upstream import UpstreamClient
 from app.delegation.assertions import AssertionVerifier
 from app.delegation.identity_client import IdentityClient
+from app.approvals.router import router as approvals_router
 from app.delegation.router_admin import router as delegation_admin_router
 from app.delegation.router_agent import router as agent_control_router
 from app.delegation.router_customer import router as customer_router
@@ -76,6 +78,7 @@ def create_app(
     app.include_router(agent_control_router)
     app.include_router(customer_router)
     app.include_router(delegation_admin_router)
+    app.include_router(approvals_router)
     app.include_router(gateway_router)
     app.add_middleware(RequestContextMiddleware)
     return app

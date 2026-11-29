@@ -2,6 +2,8 @@ import os
 import subprocess
 import sys
 
+import httpx
+
 import psycopg
 import pytest
 
@@ -18,6 +20,41 @@ def settings():
     except UnsafeTestEnvironment as exc:
         pytest.exit(f"Refusing to run integration tests: {exc}", returncode=2)
     return s
+
+
+@pytest.fixture(scope="session", autouse=True)
+def development_upstream_blocked(settings):
+    """No integration test may reach the development MerchantHub (the configured default origin), whatever
+    transport or application it builds. Requests to that host or its addresses fail before any byte is sent.
+    The isolated MerchantHub used by delegated tests listens on 127.0.0.1 with a random port and stays reachable."""
+    import socket
+    from urllib.parse import urlsplit
+    origin = urlsplit(settings.merchanthub_base_url)
+    blocked_hosts = {origin.hostname}
+    try:
+        blocked_hosts |= {info[4][0] for info in socket.getaddrinfo(origin.hostname, origin.port or 80)}
+    except OSError:
+        pass  # not resolvable here: nothing to reach
+    blocked_hosts.discard("127.0.0.1")  # never block the in-process isolated servers
+    blocked_hosts.discard("::1")
+    blocked = {(h, origin.port) for h in blocked_hosts}
+    original_async = httpx.AsyncHTTPTransport.handle_async_request
+    original_sync = httpx.HTTPTransport.handle_request
+    def check(request):
+        if (request.url.host, request.url.port) in blocked:
+            raise httpx.ConnectError(f"integration tests must not reach the development MerchantHub ({request.url.host})",
+                                     request=request)
+    async def guarded_async(self, request):
+        check(request)
+        return await original_async(self, request)
+    def guarded_sync(self, request):
+        check(request)
+        return original_sync(self, request)
+    httpx.AsyncHTTPTransport.handle_async_request = guarded_async
+    httpx.HTTPTransport.handle_request = guarded_sync
+    yield blocked
+    httpx.AsyncHTTPTransport.handle_async_request = original_async
+    httpx.HTTPTransport.handle_request = original_sync
 
 
 @pytest.fixture(scope="session")
@@ -117,8 +154,16 @@ class Tenant:
 
 @pytest.fixture
 async def app(settings, engine, migrated_database):
-    """A fresh application per test, so the in-process login limiter starts empty."""
-    return create_app(settings, engine)
+    """A fresh application per test, so the in-process login limiter starts empty.
+
+    Its upstream transport refuses every request: a test that needs an upstream must override this
+    fixture with a double or the isolated hub, so no test can ever reach the development MerchantHub.
+    """
+    return create_app(settings, engine, upstream_transport=httpx.MockTransport(_refuse_upstream))
+
+
+def _refuse_upstream(request):
+    raise httpx.ConnectError(f"integration tests must not reach {request.url.host}", request=request)
 
 
 @pytest.fixture

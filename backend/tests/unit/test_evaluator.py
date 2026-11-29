@@ -402,3 +402,11 @@ def test_organization_and_agent_scope_still_win_over_delegation_failures():
 def test_entitlement_is_not_required_for_independent_agents_but_enforced_when_supplied():
     assert codes(decide(ALLOW_ALL, boundaries=BOUNDS)) == (ALLOW, "allowed")
     assert codes(decide(ALLOW_ALL, boundaries=BOUNDS + (ENT_FALSE,))) == (DENY, "boundary_customer_entitlement")
+
+
+def test_applicable_policy_versions_is_sorted_and_respects_applicability():
+    from app.policies.evaluator import applicable_policy_versions
+    ps = [policy([allow("a")], pid="b", version=2), policy([allow("a")], pid="a", version=5),
+          policy([allow("a")], pid="c", enabled=False), policy([allow("a")], pid="d", ops=("orders.read",))]
+    assert applicable_policy_versions(ps, context()) == (("a", 5), ("b", 2))
+    assert applicable_policy_versions(list(reversed(ps)), context()) == (("a", 5), ("b", 2))

@@ -12,6 +12,7 @@ from app.identity import models as identity_models  # noqa: F401
 from app.policies import models as policy_models  # noqa: F401
 from app.gateway import models as gateway_models  # noqa: F401
 from app.delegation import models as delegation_models  # noqa: F401
+from app.approvals import models as approval_models  # noqa: F401
 
 target_metadata = Base.metadata
 

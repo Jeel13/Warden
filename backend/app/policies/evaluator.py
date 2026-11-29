@@ -134,6 +134,13 @@ def _rule_matches(rule: Rule, ctx: AuthorizationContext) -> bool:
     return True
 
 
+def applicable_policy_versions(policies: Iterable[Policy], ctx: AuthorizationContext) -> tuple[tuple[str, int], ...]:
+    """The (policy ID, version) pairs that apply to this context, sorted. Pure; decision logic is unchanged.
+
+    Used to detect policy changes between an approval's creation and its execution."""
+    return tuple(sorted((p.id, p.version) for p in policies if isinstance(p, Policy) and _applicable(p, ctx)))
+
+
 def evaluate(policies: Iterable[Policy], ctx: AuthorizationContext) -> Decision:
     if validate_context(ctx) is not None:
         return _deny("invalid_context")

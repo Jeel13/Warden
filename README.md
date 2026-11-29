@@ -138,7 +138,7 @@ The engine decides **ALLOW**, **DENY** or **REVIEW** for a request, from typed c
 7. Deny early, without any upstream call, if the outcome cannot depend on the resource (no applicable policy, boundary, delegation or task failure).
 8. Fetch trusted context for endpoints with a `resource_context`: `GET <configured origin><context_path>` with the service credential. The response must be a bounded JSON object whose `resource_type` and `resource_id` match the request. Ownership and attributes come only from it. A 404 is shown to the agent exactly like an unauthorized request (`no_matching_allow`). Other failures deny with `context_unavailable` or `context_invalid`.
 9. Evaluate with the deterministic engine, then persist the decision, evidence (policy IDs, versions, rule IDs, effects) and, for ALLOW, the dispatch intent (`dispatching`), with a `gateway.decision` audit event, in one transaction. If that fails nothing is sent (503).
-10. DENY returns 403 `access_denied` with `reason_code` and `explanation`. REVIEW returns 403 `approval_required` (`review_required`). No approval record is created and nothing is sent. A corrupt stored policy or unavailable dependency denies (`policy_unavailable`).
+10. DENY returns 403 `access_denied` with `reason_code` and `explanation`. REVIEW returns 202 with a pending approval (see Human approvals). Nothing is sent and nothing is reserved. A corrupt stored policy or unavailable dependency denies (`policy_unavailable`).
 11. ALLOW: re-check that the stored origin equals `MERCHANTHUB_BASE_URL`, render the upstream path from the registered template and validated parameters, and send the validated body (canonical JSON) with constructed headers only. No database transaction is open during the call.
 12. Record the outcome with its audit event and return the upstream status and JSON body with only `Content-Type` and `X-Request-ID` headers.
 
@@ -158,7 +158,7 @@ docker compose run --rm -e ADMIN_USERNAME -e ADMIN_PASSWORD -v "$PWD/demo/agents
 Expected: Inventory Scout reads products and inventory (200) and is denied orders, order deletion and revenue (403 `no_applicable_policy`). Shopping Assistant is denied everything (403 `delegation_required`). Both get 401 after revocation.
 
 ## Customer delegation and task grants
-Shopping Assistant (a delegated agent) can act for a MerchantHub customer only after that customer signs in and consents, and only within the consented scope, a short-lived task, and atomic budgets. Independent agents are unchanged. REVIEW still returns 403 `approval_required` (no approval workflow yet). This is a minimal demonstration of consent and identity federation. It is not an OAuth 2.0 or OpenID Connect implementation and makes no compliance claim.
+Shopping Assistant (a delegated agent) can act for a MerchantHub customer only after that customer signs in and consents, and only within the consented scope, a short-lived task, and atomic budgets. Independent agents are unchanged. REVIEW returns 202 with a pending approval (see Human approvals). This is a minimal demonstration of consent and identity federation. It is not an OAuth 2.0 or OpenID Connect implementation and makes no compliance claim.
 
 **Identity.** MerchantHub owns customers, their scrypt-hashed passwords (seeded from `MERCHANTHUB_DEMO_CUSTOMER_00x_PASSWORD`, never committed or logged), status, entitlements and ownership. Warden stores only the trusted issuer and subject (`external_users`). The browser signs in through Warden's narrow `/api/v1/customer/login` route. Warden forwards the username and password once to MerchantHub's private `POST /internal/identity/assertions` and never stores or logs them. MerchantHub returns a 60-second Ed25519-signed JWT (`MERCHANTHUB_IDENTITY_SIGNING_KEY`, separate from the service credential). Warden verifies it with only the public key (`MERCHANTHUB_IDENTITY_VERIFY_KEY`):
 - algorithm exactly `EdDSA`;
@@ -206,11 +206,48 @@ Outcomes:
 - `failed_pre_dispatch` or a response status MerchantHub's contract defines as no-effect releases it (counters returned);
 - timeouts, resets, 5xx responses, invalid responses and outcome-recording failures keep it (`unknown` or `reserved`).
 
-REVIEW and DENY never reserve. REVIEW is still checked for budget eligibility first. New tasks never replenish the delegation budget. There are no retries, no reconciliation and no exactly-once claim.
+REVIEW and DENY never reserve. REVIEW is still checked for budget eligibility first, and an approved request reserves only when it executes. New tasks never replenish the delegation budget. There are no retries, no reconciliation and no exactly-once claim.
 
 **Revocation.** Customers (`/customer` page, or `POST /api/v1/customer/delegations/{id}/revoke`) and administrators (`POST /api/v1/delegations/{id}/revoke`, `POST /api/v1/task-grants/{id}/revoke`) revoke. Revoking a delegation revokes its tasks and every child credential for subsequent requests. Already dispatched operations are not recalled.
 
-**Demonstration.** `demo/agents/delegated_demo.py` (a scripted client, not an autonomous agent) runs the whole scenario over HTTP: bootstrap denial, consent, owned and other orders, inventory and revenue denial, task-required refund denial, a task refund of 2500, operation exhaustion, REVIEW at 7500, limit and budget denials, out-of-task resources, completion and revocation. It performs real (simulated) refunds, so it runs against the isolated test stack in `tests/integration/test_delegation_e2e.py` (a real Warden and a real MerchantHub on `merchanthub_e2e`), never against the development data. The browser consent page can be tried on the development stack by rejecting a request, which leaves no delegation.
+**Demonstration.** `demo/agents/delegated_demo.py` (a scripted client, not an autonomous agent) runs the whole scenario over HTTP: bootstrap denial, consent, owned and other orders, inventory and revenue denial, task-required refund denial, a task refund of 2500, operation exhaustion, limit and budget denials, out-of-task resources, completion and revocation, and the approval scenarios described under Human approvals. It performs real (simulated) refunds, so it runs against the isolated test stack in `tests/integration/test_delegation_e2e.py` (a real Warden and a real MerchantHub on `merchanthub_e2e`), never against the development data. The browser consent page can be tried on the development stack by rejecting a request, which leaves no delegation.
+
+## Human approvals
+A REVIEW decision creates a persistent approval and returns **202** with `request_id`, `approval_id`, `status: pending`, `reason_code`, `expires_at`, `status_url` and `existing`. Nothing is dispatched and no budget is reserved. An administrator approves or rejects it. On approval Warden revalidates everything and executes the stored request at most once, synchronously, inside the approve call. There are no workers, queues, retries, notifications or transferable approval tokens.
+
+**States.** `pending`, then `rejected`, `expired`, `invalidated`, or `executing` followed by `executed`, `failed` or `unknown`. The lifetime is 5 minutes, capped at the credential, delegation and task expiry. Expiry is lazy: a pending approval past `expires_at` is shown as `expired` and becomes `expired` when someone tries to approve it.
+
+**Binding.** The approval stores the validated request (operation, method, path parameters, canonical body, client idempotency key), the agent, credential, delegation and task, the policy snapshot (the IDs and versions of the policies that applied) and the review requirements, with a SHA-256 hash over all of them. Decisions accept only an optional `note` (at most 500 characters). Any other field is rejected, so the administrator can't change the amount, the order or the budget. A stored request whose hash no longer matches is invalidated (`integrity`).
+
+**Execution.** Approve runs the normal gateway pipeline again from the stored request. It reloads the credential by ID (it must still be valid), resolves the endpoint, revalidates the body against the current schema, reloads delegation, task and current customer entitlements, fetches fresh trusted context, and evaluates current policies. Execution is refused, and the approval invalidated with a reason, when:
+- the credential, delegation or task was revoked, completed or expired (`credential_revoked`, `credential_expired` and similar);
+- the evaluation is now DENY (its reason code, for example `boundary_customer_entitlement` or `no_matching_allow` after an ownership change);
+- the set of applicable policy versions differs (`policy_changed`);
+- the current review requirements are not a subset of the approved ones (`review_changed`);
+- the budget is no longer sufficient (`budget_exceeded`, `task_operations_exhausted`).
+
+Otherwise one transaction locks the approval, then the delegation, then the task. It re-checks that the approval is still pending and unexpired, reserves the budget, records a new execution request (`execution_request_id`; the original REVIEW record is never rewritten), sets `executing` and writes `approval.approved` and `approval.execution_claimed`. A concurrent approve or reject finds the row no longer pending and gets 409 `invalid_transition`. The dispatch and its settlement are the same as for an ALLOW. A 2xx response gives `executed` (reservation consumed). A confirmed no-effect response gives `failed` (released). A timeout, reset or 5xx gives `unknown` (reservation retained). An `unknown` or `executing` approval is never reclaimed or retried. If the outcome cannot be recorded, the approval stays `executing` and the approve call returns 500 with the approval view.
+
+**Idempotency.** For budget-consuming requests the approval uses the reservation's idempotency scope (organization, agent, delegation, operation, client key). Other requests with an `Idempotency-Key` use a scope of organization, agent, delegation and key. A partial unique index allows one `pending`, `executing`, `executed` or `unknown` approval per scope. The same key with the same request returns the existing approval (202, `existing: true`). A different request gets 409 `idempotency_key_conflict`. After execution, the original request gets 409 `duplicate_request` from the reservation. Without a key, every REVIEW creates a new approval.
+
+**APIs.** Administrator, session and CSRF required, own organization only:
+- `GET /api/v1/approvals?status=&limit=&offset=`
+- `GET /api/v1/approvals/{id}`
+- `POST /api/v1/approvals/{id}/approve`
+- `POST /api/v1/approvals/{id}/reject`
+
+The requesting agent can call `GET /api/v1/agent/approvals/{id}` with the same agent's credential. For a delegated approval, the credential must belong to the same delegation, so bootstrap credentials and other agents get 404. The agent view omits the deciding administrator and the note. Every transition writes an audit event (`approval.created`, `approval.approved`, `approval.rejected`, `approval.execution_claimed`, `approval.executed`, `approval.failed`, `approval.unknown`, `approval.invalidated`, `approval.expired`).
+
+**Page.** Signed-in administrators get an **Approvals** tab showing the pending count, a status filter, a paginated list, details including the refund amount and currency, and a note that the snapshot is revalidated before execution. It has Approve and Reject buttons that are disabled while a decision is in flight. Migration `0008_approvals` adds the table.
+
+**Demonstration.** `demo/agents/delegated_demo.py` now also runs 16 numbered approval scenarios against the isolated stack, for example:
+- a 2500 refund that executes directly, and a 7500 refund that returns 202;
+- a repeated request that returns the same approval, and a modified request that gets 409;
+- administrator approval and execution, with duplicate approvals and repeats that don't execute again;
+- rejection, expiry (a 60-second task, so the demo waits about a minute), task revocation, task completion, a policy edit, insufficient task budget and delegation revocation, none of which executes;
+- an unchanged independent agent.
+
+It runs in `tests/integration/test_delegation_e2e.py` (68 checks), never against the development data, because it performs real refunds and edits a policy description (then restores it, which leaves the version two higher).
 
 ## Tests
 Rebuild after code changes (`docker compose build`). Images copy the source and do not bind-mount it.
@@ -238,12 +275,13 @@ Integration tests refuse to run unless the database is `warden_test` (`APP_ENV=t
 Python dependencies are pinned in `backend/requirements.txt`, `backend/requirements-dev.txt` and `demo/merchant_hub/requirements*.txt`. The direct dependencies are listed in the `*.in` files. Node dependencies are locked in `frontend/package-lock.json` (install with `npm ci`).
 
 ## Current limitations
-- Mounted routes: health, administrator authentication, agents and credentials, registry, policies, the gateway, agent control APIs, customer sign-in and consent, administrator delegation and task views. There is no approval endpoint yet: REVIEW decisions are 403.
-- The gateway supports no query parameters. Unknown outcomes and retained reservations are recorded but not reconciled.
+- Mounted routes: health, administrator authentication, agents and credentials, registry, policies, the gateway, agent control APIs, customer sign-in and consent, administrator delegation and task views, approvals.
+- The gateway supports no query parameters. Unknown outcomes, retained reservations and approvals left `executing` or `unknown` are recorded but not reconciled.
+- Approvals have no notifications, approval chains, multi-approver rules or delegation of approval rights. Execution is synchronous in the approve request. Expired approvals are marked lazily, not by a background job.
 - The customer password passes through Warden on its way to MerchantHub (not stored or logged). Demo customer passwords are present in the MerchantHub container environment for its seed.
 - `endpoint_controls` has no management API (created by the seed). One trusted identity provider is configured through settings.
 - The gateway is served only on the backend port. The Vite dev server answers `/gateway/...` with the frontend page.
-- The frontend has only sign-in, sign-out and the status shell. There are no management pages.
+- The frontend has sign-in, sign-out, the status shell and the Approvals page. There are no other management pages.
 - Agent authentication failures are not audited yet (the gateway specification decides volume and context). Duplicate JSON keys are not rejected on administrator requests.
 - `resource_context` and `request_schema` cannot be changed after endpoint registration.
 - The login limiter is in-process and resets on restart.

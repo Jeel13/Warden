@@ -177,7 +177,7 @@ async def test_review_checks_eligibility_but_never_reserves_or_dispatches(env, t
     _, _, client, _, d = env
     task = (await create_task(client, d["token"])).json()
     r = await refund(client, task["token"], 7500)
-    assert r.status_code == 403 and r.json()["error"]["code"] == "approval_required"
+    assert r.status_code == 202 and r.json()["status"] == "pending"  # Specification 07: a pending approval
     assert transport.business("POST") == [] and await reservations(engine, d["delegation_id"]) == []
     assert await counters(engine, d["delegation_id"], task["id"]) == (0, (0, 0))
     over = await refund(client, task["token"], 12000)  # above the task's limit: denied, not sent for review

@@ -43,14 +43,8 @@ class AgentAuthenticationError(Exception):
         self.reason = reason  # malformed | unknown | expired | revoked | agent_inactive | purpose_mismatch | parent_inactive
 
 
-async def authenticate_agent(session: AsyncSession, authorization: str | None) -> AgentPrincipal:
-    if authorization is None or not authorization[: len(BEARER)].lower() == BEARER:
-        raise AgentAuthenticationError("malformed")
-    token = authorization[len(BEARER):]
-    if not AGENT_TOKEN.fullmatch(token):  # also rejects admin session tokens (`wds_`)
-        raise AgentAuthenticationError("malformed")
-
-    row = (await session.execute(
+async def _credential_row(session: AsyncSession, condition):
+    return (await session.execute(
         select(
             Credential.id, Credential.organization_id, Credential.agent_id, Credential.revoked_at, Credential.purpose,
             Credential.delegation_id, Credential.task_grant_id,
@@ -65,8 +59,11 @@ async def authenticate_agent(session: AsyncSession, authorization: str | None) -
                    & (Delegation.organization_id == Credential.organization_id))
         .outerjoin(TaskGrant, (TaskGrant.id == Credential.task_grant_id)
                    & (TaskGrant.organization_id == Credential.organization_id))
-        .where(Credential.token_hash == hash_token(token))
+        .where(condition)
     )).first()
+
+
+def _principal_from_row(row) -> AgentPrincipal:
     if row is None:
         raise AgentAuthenticationError("unknown")
     if row.revoked_at is not None:
@@ -89,6 +86,23 @@ async def authenticate_agent(session: AsyncSession, authorization: str | None) -
         organization_id=row.organization_id, agent_id=row.agent_id, credential_id=row.id, agent_type=agent_type,
         purpose=row.purpose, delegation_id=row.delegation_id, task_grant_id=row.task_grant_id,
     )
+
+
+async def principal_for_credential(session: AsyncSession, credential_id: UUID, organization_id: UUID) -> AgentPrincipal:
+    """The same checks as bearer authentication, for a stored credential ID (approval execution). No token needed."""
+    row = await _credential_row(session, (Credential.id == credential_id) & (Credential.organization_id == organization_id))
+    return _principal_from_row(row)
+
+
+async def authenticate_agent(session: AsyncSession, authorization: str | None) -> AgentPrincipal:
+    if authorization is None or not authorization[: len(BEARER)].lower() == BEARER:
+        raise AgentAuthenticationError("malformed")
+    token = authorization[len(BEARER):]
+    if not AGENT_TOKEN.fullmatch(token):  # also rejects admin session tokens (`wds_`)
+        raise AgentAuthenticationError("malformed")
+
+    row = await _credential_row(session, Credential.token_hash == hash_token(token))
+    return _principal_from_row(row)
 
 
 async def agent_principal(request: Request) -> AgentPrincipal:

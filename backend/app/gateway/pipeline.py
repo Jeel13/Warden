@@ -8,14 +8,17 @@ sequence. The pipeline calls the existing authenticator, resolver, loader and ev
 No database transaction is open while an HTTP call is in flight. Every failure before a persisted ALLOW
 means no business operation was sent."""
 
+import hashlib
 import json
 import logging
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -47,7 +50,8 @@ from app.policies.context import (
     RequestData, Resource, TaskContext,
 )
 from app.policies.domain import Decision, DecisionKind, Policy
-from app.policies.evaluator import evaluate
+from app.audit.service import AuditContext, audit
+from app.policies.evaluator import applicable_policy_versions, evaluate
 from app.policies.service import load_policies
 from app.policies.strictjson import StrictJsonError, loads_strict
 from app.services.lookup import Route, resolve_route
@@ -56,6 +60,7 @@ from app.services.resolver import ResolutionError
 
 security_log = logging.getLogger("warden.security")
 MAX_REQUEST_BODY_BYTES = 8 * 1024
+APPROVAL_TTL = timedelta(minutes=5)
 
 _RESOLUTION_ERRORS = {
     "service_not_found": "not_found", "service_disabled": "not_found", "operation_not_found": "not_found",
@@ -81,6 +86,16 @@ class ContextFailure(Exception):
     def __init__(self, reason_code: str) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
+
+
+@dataclass(frozen=True)
+class Authorized:
+    decision: Decision
+    policies: list
+    context: AuthorizationContext
+    authority: Authority | None
+    control: Control | None
+    reservation: ReservationRequest | None
 
 
 @dataclass(frozen=True)
@@ -153,6 +168,20 @@ class GatewayPipeline:
         route = await self._resolve(principal, recorder, slug, request.method, path)
         control = await self._load_control(principal, route)
         validated = await self._validate_request(request, route, control, principal)
+        auth = await self._authorize(principal, route, validated, recorder, control)
+        if auth.decision.kind is DecisionKind.REVIEW:
+            return await self._create_approval(principal, recorder, route, validated, auth)
+        await self._enforce(recorder, auth.decision, auth.reservation)
+        return await self._dispatch(request, principal, recorder, route, validated, authority=auth.authority, control=control,
+                                    reservation=auth.reservation)
+
+    async def _authorize(
+        self, principal: AgentPrincipal, route: Route, validated: "ValidatedRequest", recorder: RequestRecorder,
+        control: Control | None,
+    ) -> "Authorized":
+        """Every authorization step after request validation. DENY is recorded and raised here; ALLOW and REVIEW
+        are returned with their final context, policies, authority and (for budget-consuming operations) the
+        reservation to make. Shared by direct requests and approval execution."""
         policies, agent_active = await self._load_authorization_inputs(principal, route, recorder)
         authority = await self._load_authority(principal, route, validated, control, recorder)
 
@@ -180,14 +209,226 @@ class GatewayPipeline:
                 await self._enforce(recorder, _system_decision(failure.reason_code))
             if authority is not None and authority.subject is not None and resource.owner_id != authority.subject:
                 await self._enforce(recorder, _system_decision("resource_not_owned"))  # looks like no_matching_allow externally
-        decision = evaluate(policies, context(resource, entitlement_ok))
+        final = context(resource, entitlement_ok)
+        decision = evaluate(policies, final)
+        if decision.kind is DecisionKind.DENY:
+            await self._enforce(recorder, decision)
 
         reservation = None
-        if decision.kind is not DecisionKind.DENY and authority is not None and control is not None and control.budget_field:
+        if authority is not None and control is not None and control.budget_field:
             reservation = await self._budget_check(principal, recorder, route, validated, authority, control)
-        await self._enforce(recorder, decision, reservation if decision.kind is DecisionKind.ALLOW else None)
-        return await self._dispatch(request, principal, recorder, route, validated, authority=authority, control=control,
-                                    reservation=reservation)
+        return Authorized(decision, policies, final, authority, control, reservation)
+
+    # ------------------------------------------------------------------ approvals: creation
+    def _approval_scope(self, principal: AgentPrincipal, auth: "Authorized", route: Route, validated: "ValidatedRequest") -> str | None:
+        if auth.reservation is not None:
+            return auth.reservation.idempotency_scope  # the Specification 06 scope: one logical operation per key
+        if validated.client_idempotency_key is None:
+            return None  # without a key every request is a separate approval
+        raw = f"approval:{principal.organization_id}:{principal.agent_id}:{principal.delegation_id or '-'}:{route.endpoint.operation_id}:{validated.client_idempotency_key}"
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    async def _create_approval(
+        self, principal: AgentPrincipal, recorder: RequestRecorder, route: Route, validated: "ValidatedRequest", auth: "Authorized"
+    ) -> Response:
+        from app.approvals.binding import binding_hash
+        from app.approvals.models import Approval
+        from app.delegation.models import Delegation, TaskGrant
+        from app.identity.models import Credential
+
+        now = datetime.now(UTC)
+        async with self._factory() as session:
+            limits = [now + APPROVAL_TTL, await session.scalar(select(Credential.expires_at).where(Credential.id == principal.credential_id))]
+            if principal.delegation_id is not None:
+                limits.append(await session.scalar(select(Delegation.expires_at).where(Delegation.id == principal.delegation_id)))
+            if principal.task_grant_id is not None:
+                limits.append(await session.scalar(select(TaskGrant.expires_at).where(TaskGrant.id == principal.task_grant_id)))
+        expires = min(x for x in limits if x is not None)
+        if expires <= now + timedelta(seconds=1):
+            await self._enforce(recorder, _system_decision("authority_changed"))
+        request_json = {"operation_id": route.endpoint.operation_id, "method": route.endpoint.method,
+                        "path_params": dict(validated.path_params), "body": validated.body,
+                        "client_idempotency_key": validated.client_idempotency_key}
+        values = dict(
+            organization_id=principal.organization_id, agent_id=principal.agent_id, credential_id=principal.credential_id,
+            delegation_id=auth.authority.delegation_id if auth.authority else None,
+            task_grant_id=auth.authority.task_grant_id if auth.authority else None,
+            service_id=route.service.id, endpoint_id=route.endpoint.endpoint_id, operation_id=route.endpoint.operation_id,
+            http_method=route.endpoint.method, request=request_json,
+            idempotency_scope=self._approval_scope(principal, auth, route, validated),
+            policy_snapshot=[{"policy_id": pid, "version": v} for pid, v in applicable_policy_versions(auth.policies, auth.context)],
+            review_requirements=[{"policy_id": m.policy_id, "policy_version": m.policy_version, "rule_id": m.rule_id}
+                                 for m in auth.decision.review_requirements],
+        )
+        approval = Approval(id=uuid.uuid4(), api_request_id=recorder.request_id, status="pending", created_at=now, expires_at=expires,
+                            request_hash=binding_hash(values), **values)
+        logical = request_hash(route.endpoint.operation_id, validated.path_params, validated.body)
+        try:
+            approval, created = await recorder.create_approval(auth.decision, approval, logical)
+        except ReservationRefused as refused:
+            raise Reject(refused.reason, "idempotency") from None
+        except PersistenceFailure:
+            self._log("gateway.record_failed", recorder.request_id, "approval")
+            raise ApiError("dependency_unavailable") from None
+        status = approval.status if not (approval.status == "pending" and approval.expires_at <= now) else "expired"
+        return JSONResponse(status_code=202, content={
+            "request_id": str(recorder.request_id), "approval_id": str(approval.id), "status": status,
+            "reason_code": "review_required", "expires_at": approval.expires_at.isoformat(),
+            "status_url": f"/api/v1/agent/approvals/{approval.id}", "existing": not created})
+
+    # ------------------------------------------------------------------ approvals: decision and execution
+    async def _invalidate(self, approval_id: uuid.UUID, organization_id: uuid.UUID, reason: str, status: str = "invalidated",
+                          actor: AuditContext | None = None) -> None:
+        from app.approvals.models import Approval
+        async with self._factory() as session, session.begin():
+            a = await session.scalar(select(Approval).where(Approval.id == approval_id, Approval.organization_id == organization_id)
+                                     .with_for_update())
+            if a is None or a.status != "pending":
+                return
+            a.status, a.status_reason = status, reason[:64]
+            await session.flush()
+            await audit.record(session, actor or AuditContext("system"), organization_id=organization_id,
+                               event_type=f"approval.{status}", target_type="approval", target_id=a.id, metadata={"reason": reason[:64]})
+
+    async def reject_approval(self, approval_id: uuid.UUID, admin, note: str | None, request_id: uuid.UUID):
+        from app.approvals.models import Approval
+        ctx = AuditContext("admin", admin.administrator_id, request_id)
+        async with self._factory() as session, session.begin():
+            a = await session.scalar(select(Approval).where(Approval.id == approval_id, Approval.organization_id == admin.organization_id)
+                                     .with_for_update())
+            if a is None:
+                raise ApiError("not_found")
+            if a.status == "pending" and a.expires_at <= datetime.now(UTC):
+                a.status, a.status_reason = "expired", "expired"
+                await session.flush()
+                await audit.record(session, ctx, organization_id=a.organization_id, event_type="approval.expired",
+                                   target_type="approval", target_id=a.id)
+                return a
+            if a.status != "pending":
+                raise ApiError("invalid_transition")
+            a.status, a.decided_by, a.decided_at, a.decision_note = "rejected", admin.administrator_id, datetime.now(UTC), note
+            await session.flush()
+            await audit.record(session, ctx, organization_id=a.organization_id, event_type="approval.rejected",
+                               target_type="approval", target_id=a.id, metadata={"has_note": note is not None})
+            return a
+
+    async def execute_approval(self, approval_id: uuid.UUID, admin, note: str | None, request_id: uuid.UUID) -> str:
+        """Approve and execute the stored request at most once. Returns the resulting approval status."""
+        from app.approvals.binding import binding_hash, binding_values
+        from app.approvals.models import Approval
+        from app.identity.authenticator import principal_for_credential
+        from app.services.models import Endpoint, Service
+
+        started = time.perf_counter()
+        org = admin.organization_id
+        admin_ctx = AuditContext("admin", admin.administrator_id, request_id)
+        async with self._factory() as session:
+            a = await session.scalar(select(Approval).where(Approval.id == approval_id, Approval.organization_id == org))
+            if a is None:
+                raise ApiError("not_found")
+            if a.status == "pending" and a.expires_at <= datetime.now(UTC):
+                await self._invalidate(a.id, org, "expired", status="expired", actor=admin_ctx)
+                return "expired"
+            if a.status != "pending":
+                raise ApiError("invalid_transition")
+            if binding_hash(binding_values(a)) != a.request_hash:
+                await self._invalidate(a.id, org, "integrity", actor=admin_ctx)  # corrupted or tampered: fail closed
+                return "invalidated"
+            stored = a.request
+            try:
+                principal = await principal_for_credential(session, a.credential_id, org)
+            except AgentAuthenticationError as exc:
+                await self._invalidate(a.id, org, f"credential_{exc.reason}", actor=admin_ctx)
+                return "invalidated"
+            if (principal.agent_id, principal.delegation_id, principal.task_grant_id) != (a.agent_id, a.delegation_id, a.task_grant_id):
+                await self._invalidate(a.id, org, "integrity", actor=admin_ctx)
+                return "invalidated"
+            service = await session.scalar(select(Service).where(Service.id == a.service_id, Service.organization_id == org))
+            endpoint = await session.scalar(select(Endpoint).where(Endpoint.id == a.endpoint_id, Endpoint.organization_id == org))
+
+        exec_id = uuid.uuid4()
+        recorder = RequestRecorder(self._factory, exec_id, principal, a.http_method, started)
+        recorder.approval_id = a.id
+        try:
+            await recorder.begin()
+        except PersistenceFailure:
+            raise ApiError("dependency_unavailable") from None
+        try:
+            if service is None or endpoint is None:
+                raise Reject("not_found", "endpoint_unavailable")
+            path = render_template(endpoint.path_template, stored["path_params"])
+            route = await self._resolve(principal, recorder, service.slug, a.http_method, path)
+            if route.endpoint.endpoint_id != a.endpoint_id or dict(route.endpoint.path_params) != stored["path_params"]:
+                raise Reject("invalid_request", "endpoint_changed")
+            control = await self._load_control(principal, route)
+            validated = self._revalidate_body(route, stored)
+            auth = await self._authorize(principal, route, validated, recorder, control)
+        except Reject as rejection:
+            await self._record_reject(recorder, rejection)
+            await self._invalidate(a.id, org, rejection.reason_code, actor=admin_ctx)
+            return "invalidated"
+        except (ApiError, InvalidPath) as exc:  # a current DENY (already recorded on the execution request) or a bad route
+            reason = (getattr(exc, "extra", None) or {}).get("reason_code") or getattr(exc, "code", "invalid_path")
+            await self._invalidate(a.id, org, reason, actor=admin_ctx)
+            return "invalidated"
+
+        current = [{"policy_id": pid, "version": v} for pid, v in applicable_policy_versions(auth.policies, auth.context)]
+        if current != a.policy_snapshot:
+            await self._record_reject(recorder, Reject("approval_invalidated", "policy_changed"))
+            await self._invalidate(a.id, org, "policy_changed", actor=admin_ctx)
+            return "invalidated"
+        if auth.decision.kind is DecisionKind.REVIEW:
+            needed = {(m.policy_id, m.policy_version, m.rule_id) for m in auth.decision.review_requirements}
+            approved = {(r["policy_id"], r["policy_version"], r["rule_id"]) for r in a.review_requirements}
+            if not needed <= approved:  # only the exact approved review requirements are satisfied
+                await self._record_reject(recorder, Reject("approval_invalidated", "review_changed"))
+                await self._invalidate(a.id, org, "review_changed", actor=admin_ctx)
+                return "invalidated"
+
+        try:
+            await recorder.claim_approval(auth.decision, a.id, admin.administrator_id, note, auth.reservation)
+        except ReservationRefused as refused:
+            if refused.reason == "invalid_transition":
+                await self._record_reject(recorder, Reject("invalid_transition", "already_decided"))
+                raise ApiError("invalid_transition") from None
+            await self._record_reject(recorder, Reject("approval_invalidated", refused.reason))
+            await self._invalidate(a.id, org, refused.reason, status="expired" if refused.reason == "approval_expired" else "invalidated",
+                                   actor=admin_ctx)
+            return "expired" if refused.reason == "approval_expired" else "invalidated"
+        except PersistenceFailure:
+            self._log("gateway.record_failed", exec_id, "claim")
+            await self._record_reject(recorder, Reject("dependency_unavailable", "claim_failed"))
+            raise ApiError("dependency_unavailable") from None
+
+        try:
+            await self._dispatch(None, principal, recorder, route, validated, authority=auth.authority, control=control,
+                                 reservation=auth.reservation)
+        except ApiError as exc:
+            if exc.code == "outcome_unrecorded":
+                return "executing"  # possibly dispatched; never reclaimed
+        async with self._factory() as session:
+            return await session.scalar(select(Approval.status).where(Approval.id == a.id))
+
+    async def _record_reject(self, recorder: RequestRecorder, rejection: Reject) -> None:
+        try:
+            await recorder.reject(rejection.error_code, rejection.reason_code)
+        except PersistenceFailure:
+            self._log("gateway.record_failed", recorder.request_id, "reject")
+
+    def _revalidate_body(self, route: Route, stored: dict) -> "ValidatedRequest":
+        """The stored body against the current registered schema. No new fields can enter here."""
+        schema = route.endpoint.request_schema
+        body = stored.get("body")
+        if schema is None:
+            if body is not None:
+                raise Reject("invalid_request", "schema_changed")
+            return ValidatedRequest(dict(route.endpoint.path_params), None, None, stored.get("client_idempotency_key"))
+        try:
+            checked = validate_body(schema, body)
+        except BodyInvalid:
+            raise Reject("invalid_request", "schema_changed") from None
+        canonical = json.dumps(checked, sort_keys=True, separators=(",", ":")).encode()
+        return ValidatedRequest(dict(route.endpoint.path_params), checked, canonical, stored.get("client_idempotency_key"))
 
     async def _load_control(self, principal: AgentPrincipal, route: Route) -> Control | None:
         try:

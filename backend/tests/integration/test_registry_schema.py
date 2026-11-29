@@ -91,6 +91,11 @@ async def test_endpoint_cannot_reference_another_organizations_service(conn):
 
 
 async def test_migration_downgrade_and_upgrade(engine, migrated_database):
+    down = run_command("alembic", "downgrade", "0007")
+    assert down.returncode == 0, down.stderr
+    async with engine.connect() as c:
+        tables = {r[0] for r in await c.execute(text("select tablename from pg_tables where schemaname='public'"))}
+    assert "approvals" not in tables and "delegations" in tables
     down = run_command("alembic", "downgrade", "0006")
     assert down.returncode == 0, down.stderr
     async with engine.connect() as c:

@@ -121,7 +121,12 @@ def budget_problem(amount: int, budget: Budget | None, *, needs_operations: bool
 
 
 def idempotency_scope(principal: AgentPrincipal, authority: Authority, operation_id: str, client_key: str) -> str:
-    raw = f"{principal.organization_id}:{principal.agent_id}:{authority.delegation_id}:{authority.task_grant_id or '-'}:{operation_id}:{client_key}"
+    """One logical operation per (organization, agent, delegation, operation, client key).
+
+    The task is deliberately not part of the scope: retrying the same logical refund through a different task
+    credential must be recognized as the same operation (duplicate or conflict), never executed again. A
+    legitimately new operation uses a new key."""
+    raw = f"{principal.organization_id}:{principal.agent_id}:{authority.delegation_id}:{operation_id}:{client_key}"
     return hashlib.sha256(raw.encode()).hexdigest()
 
 

@@ -19,7 +19,7 @@ pytestmark = pytest.mark.integration
 async def make_recorder(tenant, engine):
     agent = await register_agent(tenant)
     cred = await issue_credential(tenant, agent["id"])
-    principal = AgentPrincipal(tenant.org_id, uuid.UUID(agent["id"]), uuid.UUID(cred["id"]), AgentType.INDEPENDENT)
+    principal = AgentPrincipal(tenant.org_id, uuid.UUID(agent["id"]), uuid.UUID(cred["id"]), AgentType.INDEPENDENT, "independent")
     return RequestRecorder(create_session_factory(engine), uuid.uuid4(), principal, "GET", time.perf_counter()), principal
 
 

@@ -66,6 +66,7 @@ class CredentialRead(BaseModel):
     expires_at: datetime
     revoked_at: datetime | None
     status: Literal["active", "expired", "revoked"]
+    purpose: Literal["independent", "bootstrap", "delegated", "task"]
 
 
 class CredentialIssued(CredentialRead):

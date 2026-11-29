@@ -12,7 +12,7 @@ from app.core.database import Base
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     __table_args__ = (
-        CheckConstraint("actor_type in ('admin','agent','system','anonymous')", name="ck_audit_actor_type"),
+        CheckConstraint("actor_type in ('admin','agent','system','anonymous','customer')", name="ck_audit_actor_type"),
         CheckConstraint(r"event_type ~ '^[a-z_]+(\.[a-z_]+)+$'", name="ck_audit_event_type"),
         CheckConstraint(
             "organization_id is not null or event_type = 'auth.login_failed'", name="ck_audit_org_required"

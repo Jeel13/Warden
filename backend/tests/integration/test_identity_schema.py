@@ -53,14 +53,14 @@ async def test_agents_constraints(conn):
 async def test_credentials_constraints(conn):
     o1, o2 = await org(conn), await org(conn)
     a1 = await agent(conn, o1)
-    ins = ("insert into credentials (organization_id, agent_id, token_hash, expires_at) "
-           "values (:o, :a, :h, now() + interval '1 hour')")
+    ins = ("insert into credentials (organization_id, agent_id, token_hash, expires_at, purpose) "
+           "values (:o, :a, :h, now() + interval '1 hour', 'independent')")
     await conn.execute(text(ins), dict(o=o1, a=a1, h=HASH))
     await rejected(conn, ins, o=o1, a=a1, h=HASH)  # duplicate hash
     await rejected(conn, ins, o=o1, a=a1, h="short")  # not a SHA-256 hex length
     await rejected(conn, ins, o=o2, a=a1, h="b" * 64)  # agent belongs to another organization
-    await rejected(conn, "insert into credentials (organization_id, agent_id, token_hash, expires_at) "
-                         "values (:o, :a, :h, now() - interval '1 hour')", o=o1, a=a1, h="c" * 64)
+    await rejected(conn, "insert into credentials (organization_id, agent_id, token_hash, expires_at, purpose) "
+                         "values (:o, :a, :h, now() - interval '1 hour', 'independent')", o=o1, a=a1, h="c" * 64)
 
 
 async def test_admin_and_session_constraints(conn):

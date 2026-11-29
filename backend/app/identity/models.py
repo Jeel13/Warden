@@ -77,6 +77,16 @@ class Credential(Base):
         CheckConstraint("length(token_hash) = 64", name="ck_credentials_hash"),
         CheckConstraint("label is null or length(label) <= 64", name="ck_credentials_label"),
         CheckConstraint("expires_at > created_at", name="ck_credentials_expiry"),
+        CheckConstraint("purpose in ('independent','bootstrap','delegated','task')", name="ck_credentials_purpose"),
+        CheckConstraint(
+            "(purpose in ('independent','bootstrap') and delegation_id is null and task_grant_id is null)"
+            " or (purpose = 'delegated' and delegation_id is not null and task_grant_id is null)"
+            " or (purpose = 'task' and delegation_id is not null and task_grant_id is not null)",
+            name="ck_credentials_binding"),
+        ForeignKeyConstraint(["organization_id", "delegation_id"], ["delegations.organization_id", "delegations.id"],
+                             name="fk_credentials_delegation_org"),
+        ForeignKeyConstraint(["organization_id", "task_grant_id"], ["task_grants.organization_id", "task_grants.id"],
+                             name="fk_credentials_task_org"),
         Index("ix_credentials_agent", "agent_id"),
     )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, **_ID)
@@ -87,3 +97,6 @@ class Credential(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), **_NOW)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    purpose: Mapped[str] = mapped_column(String, nullable=False)
+    delegation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    task_grant_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))

@@ -2,7 +2,7 @@
 
 Warden is an authorization gateway that lets external AI agents call a SaaS provider's existing REST APIs with constrained, revocable permissions. MerchantHub is a fictional demo upstream.
 
-**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication, agent credentials, a deterministic policy engine and the enforcing API gateway.** The Compose setup here is a **development environment**, not a production deployment configuration.
+**Status: foundation, service registry, MerchantHub demo upstream, administrator authentication, agent credentials, a deterministic policy engine, the enforcing API gateway, and customer delegation with task-scoped budgets.** The Compose setup here is a **development environment**, not a production deployment configuration.
 
 ## Requirements
 Docker with Compose v2. Nothing else is needed on the host. No paid services and no LLM.
@@ -22,6 +22,7 @@ docker compose run --rm backend python -m app.cli seed                          
 docker compose run --rm merchant-hub python -m merchant_hub.cli seed               # 7. MerchantHub demo data
 docker compose run --rm admin-provision python -m app.cli provision-admin          # 8. administrator account (ADMIN_USERNAME / ADMIN_PASSWORD from .env)
 ```
+After upgrading to Specification 06, run steps 4 to 7 again (Warden migration `0007`, MerchantHub `init-schema` adds the customer columns, `seed` sets the demo customer passwords where none is set and creates the refund execution control). Rerun `provision-databases --include-test-databases` once to create `merchanthub_e2e`.
 Every step is idempotent. Migrations and seeds never run automatically. Until step 2 has run, `/health/ready` returns 503 because the Warden runtime role does not exist yet.
 
 ### Database roles
@@ -156,13 +157,69 @@ docker compose run --rm -e ADMIN_USERNAME -e ADMIN_PASSWORD -v "$PWD/demo/agents
 ```
 Expected: Inventory Scout reads products and inventory (200) and is denied orders, order deletion and revenue (403 `no_applicable_policy`). Shopping Assistant is denied everything (403 `delegation_required`). Both get 401 after revocation.
 
+## Customer delegation and task grants
+Shopping Assistant (a delegated agent) can act for a MerchantHub customer only after that customer signs in and consents, and only within the consented scope, a short-lived task, and atomic budgets. Independent agents are unchanged. REVIEW still returns 403 `approval_required` (no approval workflow yet). This is a minimal demonstration of consent and identity federation. It is not an OAuth 2.0 or OpenID Connect implementation and makes no compliance claim.
+
+**Identity.** MerchantHub owns customers, their scrypt-hashed passwords (seeded from `MERCHANTHUB_DEMO_CUSTOMER_00x_PASSWORD`, never committed or logged), status, entitlements and ownership. Warden stores only the trusted issuer and subject (`external_users`). The browser signs in through Warden's narrow `/api/v1/customer/login` route. Warden forwards the username and password once to MerchantHub's private `POST /internal/identity/assertions` and never stores or logs them. MerchantHub returns a 60-second Ed25519-signed JWT (`MERCHANTHUB_IDENTITY_SIGNING_KEY`, separate from the service credential). Warden verifies it with only the public key (`MERCHANTHUB_IDENTITY_VERIFY_KEY`):
+- algorithm exactly `EdDSA`;
+- issuer and audience;
+- expiry, issuance time and a lifetime of at most 120 s;
+- subject format;
+- a single-use `jti`;
+- the purpose;
+- binding to the exact consent session.
+
+Customer sessions use their own HttpOnly, SameSite=Strict cookie, prefix and CSRF token, separate from administrator sessions and agent credentials.
+
+**Credential purposes.** `independent` (independent agents), `bootstrap` (delegated agents, from the admin API; no business access), `delegated` (from code exchange, bound to a delegation), `task` (from a task grant, bound to the task and its delegation). Existing credentials were migrated by agent type. Every authentication re-checks the parent delegation and task (active, unexpired, same agent). Child credentials never outlive their parent.
+
+**Consent flow.**
+1. The agent's bootstrap credential calls `POST /api/v1/agent/delegation-requests` with `service_slug`, `operations`, optional `resource_constraints` (for example `{"order": ["1042"]}`), `limits` (`budget_cents`, `max_amount_cents`, required for budget-consuming operations) and `ttl_seconds` (at most 24 h). Operations must be registered and granted to the agent by an enabled allow policy (the ceiling). The response has a `consent_url` (`CONSENT_URL_BASE` + ID).
+2. The customer opens it (`/consent/{id}` in the frontend), signs in, sees the exact agent, service, operations, restrictions, limits and lifetime, and approves or rejects the whole scope. The approval sends the displayed `scope_hash`. Warden fetches the customer's current entitlements and refuses (409 `entitlement_insufficient`) unless every operation is entitled.
+3. The agent polls `GET /api/v1/agent/delegation-requests/{id}` with the same bootstrap credential. Once approved, each read mints a fresh single-use, 60-second authorization code (only its hash is stored). `POST .../exchange` with the code, under a row lock, issues the delegated credential once. Replays, other credentials, other agents, rejected and expired sessions all get 400 `invalid_grant`.
+
+**Tasks.** With the delegated credential, `POST /api/v1/agent/task-grants` creates a task that can only narrow the delegation:
+- operations must be a subset;
+- parent resource constraints must be kept or narrowed;
+- limits may not exceed the parent's limits or its remaining budget.
+
+A task has a `max_budget_operations` count and lasts 15 minutes by default (60 at most, never past the delegation). It returns a task credential once. `POST /api/v1/agent/task-grants/{id}/complete` ends it. Which operations need a task, and which body field is their budget amount, is trusted configuration in `endpoint_controls`. The seed creates it for `orders.refund`: task required, `amount_cents`, and MerchantHub's no-effect statuses.
+
+**Gateway.** For delegated agents the pipeline loads the delegation and task from the credential and checks:
+- agent, service, status and expiry;
+- operation scope and resource constraints;
+- the customer's current entitlements, from MerchantHub on every request. Unavailable entitlements deny with `entitlement_unavailable`.
+
+These become the evaluator's delegation, entitlement and task inputs. No flag is assumed. Delegated requests on resources owned by someone else are denied, and look like `no_matching_allow`. Verified delegated requests send `X-Warden-Customer-Id` with the verified subject. Nothing from the agent's headers is used. Policies still decide: a delegation is only an upper boundary.
+
+**Budgets and idempotency.** Budget-consuming delegated requests need an `Idempotency-Key`. After ALLOW, one transaction does the following, then commits before anything is sent:
+- locks the delegation and then the task;
+- re-checks the credential, agent, delegation and task;
+- checks the key: same key and request gives 409 `duplicate_request`, same key with a different request gives 409 `idempotency_key_conflict`;
+- checks `max_amount`, both budgets and the task's operation count;
+- increments the counters;
+- inserts the `budget_reservations` row and the dispatch intent;
+- records the audit events.
+
+Outcomes:
+- a 2xx response consumes the reservation;
+- `failed_pre_dispatch` or a response status MerchantHub's contract defines as no-effect releases it (counters returned);
+- timeouts, resets, 5xx responses, invalid responses and outcome-recording failures keep it (`unknown` or `reserved`).
+
+REVIEW and DENY never reserve. REVIEW is still checked for budget eligibility first. New tasks never replenish the delegation budget. There are no retries, no reconciliation and no exactly-once claim.
+
+**Revocation.** Customers (`/customer` page, or `POST /api/v1/customer/delegations/{id}/revoke`) and administrators (`POST /api/v1/delegations/{id}/revoke`, `POST /api/v1/task-grants/{id}/revoke`) revoke. Revoking a delegation revokes its tasks and every child credential for subsequent requests. Already dispatched operations are not recalled.
+
+**Demonstration.** `demo/agents/delegated_demo.py` (a scripted client, not an autonomous agent) runs the whole scenario over HTTP: bootstrap denial, consent, owned and other orders, inventory and revenue denial, task-required refund denial, a task refund of 2500, operation exhaustion, REVIEW at 7500, limit and budget denials, out-of-task resources, completion and revocation. It performs real (simulated) refunds, so it runs against the isolated test stack in `tests/integration/test_delegation_e2e.py` (a real Warden and a real MerchantHub on `merchanthub_e2e`), never against the development data. The browser consent page can be tried on the development stack by rejecting a request, which leaves no delegation.
+
 ## Tests
 Rebuild after code changes (`docker compose build`). Images copy the source and do not bind-mount it.
 ```sh
 # Create the test databases once (needs admin credentials, so it runs in the tools service)
 docker compose run --rm backend-tools python -m app.cli provision-databases --include-test-databases
 
-# Warden: unit and integration. Test databases are reset with the runtime role.
+# Warden: unit and integration. Test databases are reset with the runtime role. Delegated end-to-end tests
+# start a real MerchantHub in-process on the isolated merchanthub_e2e database (mounted from demo/merchant_hub).
 # Includes the role-isolation tests, which need admin credentials, so use backend-tools.
 docker compose run --rm -e APP_ENV=test -e POSTGRES_DB=warden_test backend-tools pytest
 
@@ -181,9 +238,10 @@ Integration tests refuse to run unless the database is `warden_test` (`APP_ENV=t
 Python dependencies are pinned in `backend/requirements.txt`, `backend/requirements-dev.txt` and `demo/merchant_hub/requirements*.txt`. The direct dependencies are listed in the `*.in` files. Node dependencies are locked in `frontend/package-lock.json` (install with `npm ci`).
 
 ## Current limitations
-- Mounted routes: health, administrator authentication, agent and credential management, registry management, policy management and the gateway. There is no consent, delegation, task or approval endpoint yet.
-- Delegated agents are always denied (`delegation_required`) until verified customer delegation exists. REVIEW decisions are 403 until an approval workflow exists.
-- The gateway supports no query parameters, no task-bound operations and no budget reservation. Unknown outcomes are recorded but not reconciled.
+- Mounted routes: health, administrator authentication, agents and credentials, registry, policies, the gateway, agent control APIs, customer sign-in and consent, administrator delegation and task views. There is no approval endpoint yet: REVIEW decisions are 403.
+- The gateway supports no query parameters. Unknown outcomes and retained reservations are recorded but not reconciled.
+- The customer password passes through Warden on its way to MerchantHub (not stored or logged). Demo customer passwords are present in the MerchantHub container environment for its seed.
+- `endpoint_controls` has no management API (created by the seed). One trusted identity provider is configured through settings.
 - The gateway is served only on the backend port. The Vite dev server answers `/gateway/...` with the frontend page.
 - The frontend has only sign-in, sign-out and the status shell. There are no management pages.
 - Agent authentication failures are not audited yet (the gateway specification decides volume and context). Duplicate JSON keys are not rejected on administrator requests.

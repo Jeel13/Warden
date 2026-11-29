@@ -277,3 +277,90 @@ PASS  Shopping Assistant GET /products after revocation     401 invalid_credenti
 - Behavior under several Uvicorn workers and sustained load.
 - Crash recovery: a process killed between `dispatching` and the outcome leaves the row `dispatching`. This is the intended durable state, but no crash was simulated and nothing reconciles it.
 - The Vite dev server does not proxy `/gateway`. Browser access to the gateway is not a goal, and agents use the backend port.
+
+## Customer delegation and task-scoped authorization (06-delegation-and-tasks)
+
+### Process
+1. Kiro reviewed the steering documents, Specifications 01 to 05 and the repository, wrote requirements, design and tasks (with a revised estimate of 7 to 9 hours against the 4 to 6 hour target, recorded in `design.md`), and implemented tasks 1 to 11 in order with tests after each. No security requirement was reduced to meet the estimate.
+
+### Decisions
+- **Assertions:** Ed25519 (`EdDSA`) JWTs via PyJWT 2.15.1 and cryptography 50.0.2 (pinned in both services). The key pair was generated into `.env` (base64 PEM) without printing. Warden receives only the public key, MerchantHub only the private key.
+- **Customer sign-in path:** Warden forwards the customer's password once to MerchantHub's private assertion route (narrow `/api/v1/customer/login`). It is never stored or logged. This keeps MerchantHub private at the cost of the password transiting Warden in memory.
+- **Code delivery:** the authorization code is minted when the initiating bootstrap credential reads an approved request, rather than at approval, so its plaintext never has to be stored or shown in the browser. Each read replaces the previous code. Only hashes are stored.
+- **Consent binding:** the customer session is bound to one consent session, the assertion carries that consent ID, and approval must quote the displayed `scope_hash` (which also covers agent, service and lifetime).
+- **Ceiling:** an operation can be requested only if an enabled policy targeting the agent has an allow rule for it. Deny-only operations (`orders.delete`) are rejected as `scope_exceeded`.
+- **Trusted execution controls** live in a new `endpoint_controls` table created by the seed (the seed never modifies existing registry rows). They mark `orders.refund` as task-required with budget field `amount_cents` and MerchantHub's no-effect statuses.
+- **Ownership** for delegated requests is enforced by the gateway after trusted context retrieval (`resource_not_owned`, shown as `no_matching_allow`), in addition to the policies and MerchantHub's own checks.
+- **Entitlements** come from a new MerchantHub route on every delegated request. A suspended customer or one without `refunds_enabled` is denied by Warden and again by MerchantHub at execution.
+- **Reservations** lock the delegation row, then the task row. The same order is used for task creation and settlement. Release returns both counters and the operation count. 2xx consumes, no-effect statuses and pre-dispatch failures release, everything else retains.
+- **Idempotency keys** are required only for budget-consuming requests by delegated or task credentials. A bootstrap credential is denied `delegation_required` before that check. This was changed after the Specification 05 smoke script showed a 422 instead of the expected 403.
+- **Audit:** `customer` was added as an audit actor type (migration extends the check constraint). Customer events carry the external-user ID, never a login name or password.
+- **Isolated real-upstream tests:** `backend-tools` mounts `demo/merchant_hub` read-only and starts a real MerchantHub with Uvicorn on a random port against the new `merchanthub_e2e` database (provisioned with `--include-test-databases`). Warden talks to it over real HTTP. The development MerchantHub data was never mutated.
+- **Migration `0007`** downgrade deletes delegated and task credentials and the gateway records made with them (development-only, destructive), because they cannot exist without their parents.
+
+### Defects found by verification
+- `NoReferencedTableError` on credential issuance: the new foreign keys referenced tables whose models were not imported by the application. Fixed by importing the delegation and gateway models in `main.py`.
+- The first full run after `0007` failed the downgrade test because `api_requests` rows referenced delegated credentials. The downgrade now deletes those rows first.
+- A test fixture inserted an ambiguous SQL parameter type, a duplicate external subject, and a NOT VALID check constraint (which MerchantHub correctly treated as a duplicate refund, not a 500). Corrected: the ambiguous-error test now uses a trigger that raises, so MerchantHub answers 500.
+- PyJWT reports a future `iat` as `ImmatureSignatureError`. It is now mapped to the `lifetime` reason.
+- Scope-guard entries for future routes that now exist were updated.
+
+### Validation results (actual, 2026-11-29)
+| Check | Result |
+|---|---|
+| Warden backend (790 unit + 424 integration), `backend-tools`, final run | 1214 passed |
+| Warden unit tests in the normal `backend` service | 790 passed |
+| MerchantHub (including new identity, entitlement and schema-upgrade tests) | 109 passed |
+| Consent, login, assertion replay and substitution, code exchange (`test_consent.py`, real MerchantHub) | 35 passed |
+| Task grants (`test_task_grants.py`) | 19 passed |
+| Delegated gateway with real MerchantHub and a fault-injecting transport (`test_delegated_gateway.py`) | 23 passed, including 6 concurrent requests on one remaining operation (exactly 1 refund), 6 concurrent duplicates (1 refund), a timeout after real execution (reservation retained, refund present), a MerchantHub 409 (released), audit failure (no reservation, no call) |
+| Scripted demonstration over real HTTP (`test_delegation_e2e.py` running `demo/agents/delegated_demo.py`) | 31/31 checks passed. Exactly two refunds (2500 and 2000 on order 1042) on `merchanthub_e2e`. Two consumed reservations |
+| Credential purpose migration on the development database | 1 delegated-agent credential became `bootstrap`, 1 independent stayed `independent` |
+| Development seed | 1 execution control created, everything else unchanged |
+| Specification 05 smoke script against the development stack | 10/10 |
+| Browser flow through the Vite dev server | consent page and `/customer` serve the app (200). Wrong password 401, real sign-in 200, consent view showed agent and operations, rejection 200, agent saw `rejected` with no code |
+| Development MerchantHub data afterwards | orders unchanged, 0 refunds. Warden: 0 delegations, 1 rejected consent session |
+| Signing key in backend, verify key in merchant-hub, customer passwords in backend | absent (0) |
+| Customer password, signing key, `wda_`/`wdc_`/`wcs_` tokens in container logs | 0 |
+
+Scripted demonstration output (actual):
+```
+PASS  bootstrap credential: GET /products                     403 access_denied (delegation_required)
+PASS  request delegation                                      201 ok
+PASS  customer sign-in (verified by MerchantHub)              200 ok
+PASS  customer views the exact consent                        200 ok
+PASS  customer approves                                       200 ok
+PASS  agent picks up the one-time code                        200 ok
+PASS  agent exchanges the code                                201 ok
+PASS  code replay                                             400 invalid_grant
+PASS  delegated: GET /orders/1042 (own order)                 200 ok
+PASS  delegated: GET /orders/2045 (another customer's)        403 access_denied (no_matching_allow)
+PASS  delegated: GET /inventory                               403 access_denied (delegation_scope)
+PASS  delegated: GET /reports/revenue                         403 access_denied (delegation_scope)
+PASS  delegated: refund without a task                        403 access_denied (task_required)
+PASS  create task (order 1042, 10000, one refund)             201 ok
+PASS  task: refund 2500                                       201 ok
+PASS  task: second refund (operation used)                    403 access_denied (task_operations_exhausted)
+PASS  task: GET /orders/1043 (outside the task)               403 access_denied (task_scope)
+PASS  create a fresh task                                     201 ok
+PASS  fresh task: refund 7500 (review required)               403 approval_required (review_required)
+PASS  fresh task: refund 12000 (over the task limit)          403 access_denied (amount_limit_exceeded)
+PASS  create a task with a 3000 budget                        201 ok
+PASS  small task: refund 2000                                 201 ok
+PASS  small task: refund 2000 (over the task budget)          403 access_denied (budget_exceeded)
+PASS  create a task above the delegation's remaining budget   422 scope_exceeded
+PASS  complete the fresh task                                 200 ok
+PASS  completed task: GET /orders/1042                        401 invalid_credential
+PASS  customer management sign-in                             200 ok
+PASS  customer revokes the delegation                         200 ok
+PASS  delegated after revocation: GET /orders/1042            401 invalid_credential
+PASS  task after delegation revocation: GET /orders/1042      401 invalid_credential
+PASS  Inventory Scout (independent): GET /products            200 ok
+31/31 checks passed; issued credentials revoked
+```
+
+### Not verified
+- The consent pages in a real browser (only type check, build and an HTTP sequence through the Vite server).
+- A process crash between reservation and outcome (the `reserved` state is covered by the outcome-persistence failure test, not a real crash).
+- Multiple Warden workers. Row locks serialize across connections, but only one process was tested.
+- The delegation-budget denial at reservation time is covered by `test_new_tasks_never_replenish_the_delegation_budget` (with an enlarged order total in the isolated database), not by the scripted demo, whose order balances are the seeded ones.

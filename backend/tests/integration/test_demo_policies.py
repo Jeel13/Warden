@@ -57,7 +57,9 @@ async def test_seed_issues_no_credentials_delegations_tasks_or_customers(engine,
     await reset_and_seed(engine)
     assert (await rows(engine, "select count(*) from credentials"))[0][0] == 0
     tables = {r[0] for r in await rows(engine, "select tablename from pg_tables where schemaname = 'public'")}
-    assert not tables & {"delegations", "task_grants", "tasks", "approvals", "customers", "external_users", "consent_sessions"}
+    assert not tables & {"tasks", "approvals", "customers"}
+    for table in ("delegations", "task_grants", "external_users", "consent_sessions", "budget_reservations"):
+        assert (await rows(engine, f"select count(*) from {table}"))[0][0] == 0, table  # no fake delegations or tasks
     events = await rows(engine, "select event_type, actor_type, details::text from audit_events where event_type like 'credential.%'")
     assert events == []
     audited = await rows(engine, "select event_type, actor_type from audit_events where event_type in ('policy.created', 'agent.registered')")

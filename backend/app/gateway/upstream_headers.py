@@ -34,7 +34,7 @@ def derive_idempotency_key(organization_id: uuid.UUID, agent_id: uuid.UUID, clie
 
 def build_upstream_headers(
     *, service_credential: str, organization_id: uuid.UUID, agent_id: uuid.UUID, request_id: uuid.UUID,
-    method: str, has_body: bool, idempotency_key: str | None,
+    method: str, has_body: bool, idempotency_key: str | None, customer_id: str | None = None,
 ) -> dict[str, str]:
     headers = {
         "Authorization": f"Bearer {service_credential}",
@@ -47,6 +47,8 @@ def build_upstream_headers(
     }
     if has_body:
         headers["Content-Type"] = "application/json"
+    if customer_id is not None:  # only for verified delegated requests: the subject from the verified delegation
+        headers["X-Warden-Customer-Id"] = customer_id
     if method in MUTATING_METHODS and idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
     return headers

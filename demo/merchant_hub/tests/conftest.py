@@ -30,11 +30,11 @@ async def engine(settings):
 
 
 @pytest.fixture(autouse=True)
-async def fresh_data(engine):
+async def fresh_data(engine, settings):
     async with engine.begin() as conn:
         await conn.execute(text("TRUNCATE refunds, orders, customers CASCADE"))
     async with session_factory(engine)() as session:
-        await seed(session)
+        await seed(session, settings)
 
 
 @pytest.fixture

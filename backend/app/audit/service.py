@@ -21,7 +21,7 @@ MAX_DETAILS_DEPTH = 8
 
 @dataclass(frozen=True)
 class AuditContext:
-    actor_type: str  # admin | agent | system | anonymous
+    actor_type: str  # admin | agent | system | anonymous | customer
     actor_id: uuid.UUID | None = None
     request_id: uuid.UUID | None = None
 

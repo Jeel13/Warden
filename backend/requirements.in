@@ -5,3 +5,5 @@ sqlalchemy[asyncio]
 psycopg[binary]
 alembic
 argon2-cffi
+pyjwt
+cryptography

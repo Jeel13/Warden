@@ -8,6 +8,23 @@ PLACEHOLDERS = frozenset({"password", "changeme", "secret", "postgres", "admin",
 MIN_CREDENTIAL_LENGTH = 32
 
 
+def load_signing_key(value: str):
+    """Decode a base64-encoded PEM Ed25519 private key. Raises ValueError without echoing the value."""
+    import base64
+    import binascii
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    try:
+        key = load_pem_private_key(base64.b64decode(value, validate=True), password=None)
+    except (ValueError, TypeError, binascii.Error):
+        raise ValueError("must be a base64-encoded PEM Ed25519 private key") from None
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("must be a base64-encoded PEM Ed25519 private key")
+    return key
+
+
 class ConfigurationError(RuntimeError):
     pass
 
@@ -27,6 +44,29 @@ class Settings(BaseSettings):
     merchanthub_db_user: str = Field(min_length=1)
     merchanthub_db_password: SecretStr
     merchanthub_service_credential: SecretStr
+    # Dedicated identity-signing key (base64-encoded PEM Ed25519 private key), separate from the service credential.
+    merchanthub_identity_signing_key: SecretStr
+    identity_issuer: str = Field(default="merchanthub-demo", pattern=r"^[a-z][a-z0-9-]{2,62}$")
+    identity_audience: str = Field(default="warden", pattern=r"^[a-z][a-z0-9-]{2,62}$")
+    # Demo customer passwords: read only by `seed`, which stores scrypt hashes. Never logged.
+    merchanthub_demo_customer_001_password: SecretStr | None = None
+    merchanthub_demo_customer_002_password: SecretStr | None = None
+
+    @field_validator("merchanthub_identity_signing_key")
+    @classmethod
+    def _signing_key(cls, v: SecretStr) -> SecretStr:
+        load_signing_key(v.get_secret_value())
+        return v
+
+    @field_validator("merchanthub_demo_customer_001_password", "merchanthub_demo_customer_002_password")
+    @classmethod
+    def _demo_password(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is None:
+            return v
+        raw = v.get_secret_value()
+        if len(raw) < 12 or is_placeholder(raw):
+            raise ValueError("must be at least 12 characters and not a placeholder value")
+        return v
 
     @field_validator("merchanthub_db_password")
     @classmethod

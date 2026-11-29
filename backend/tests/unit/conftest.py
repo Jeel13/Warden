@@ -1,8 +1,16 @@
+import base64
+
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+TEST_SIGNING_KEY = Ed25519PrivateKey.generate()
+TEST_VERIFY_KEY_B64 = base64.b64encode(TEST_SIGNING_KEY.public_key().public_bytes(
+    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
 
 ENV_KEYS = [
     "APP_ENV", "LOG_LEVEL", "DOCS_ENABLED", "POSTGRES_USER", "POSTGRES_PASSWORD",
-    "POSTGRES_DB", "POSTGRES_HOST", "POSTGRES_PORT", "MERCHANTHUB_BASE_URL", "MERCHANTHUB_SERVICE_CREDENTIAL",
+    "POSTGRES_DB", "POSTGRES_HOST", "POSTGRES_PORT", "MERCHANTHUB_BASE_URL", "MERCHANTHUB_SERVICE_CREDENTIAL", "MERCHANTHUB_IDENTITY_VERIFY_KEY",
     "ADMIN_ALLOWED_ORIGINS", "AGENT_CREDENTIAL_DEFAULT_TTL_SECONDS", "AGENT_CREDENTIAL_MAX_TTL_SECONDS",
 ]
 VALID_ENV = {
@@ -14,6 +22,7 @@ VALID_ENV = {
     "POSTGRES_PORT": "5432",
     "MERCHANTHUB_BASE_URL": "http://merchant-hub:9000",
     "MERCHANTHUB_SERVICE_CREDENTIAL": "unit-test-service-credential-not-a-placeholder-0123456789",
+    "MERCHANTHUB_IDENTITY_VERIFY_KEY": TEST_VERIFY_KEY_B64,
 }
 
 

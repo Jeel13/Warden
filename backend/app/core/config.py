@@ -12,6 +12,23 @@ from sqlalchemy import URL
 
 from app.core.urls import InvalidOrigin, normalize_origin
 
+
+def load_ed25519_public_key(value: str):
+    """Decode a base64-encoded PEM Ed25519 public key. Raises ValueError without echoing the value."""
+    import base64
+    import binascii
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    try:
+        key = load_pem_public_key(base64.b64decode(value, validate=True))
+    except (ValueError, TypeError, binascii.Error):
+        raise ValueError("must be a base64-encoded PEM Ed25519 public key") from None
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("must be a base64-encoded PEM Ed25519 public key")
+    return key
+
 PLACEHOLDER_VALUES = frozenset(
     {"password", "changeme", "secret", "postgres", "admin", "warden", "test", "example"}
 )
@@ -52,6 +69,18 @@ class Settings(BaseSettings):
     # Privileged service credential Warden presents to MerchantHub. Never logged, audited or returned.
     merchanthub_service_credential: SecretStr
 
+    # Identity federation: the trusted issuer's Ed25519 public key (base64-encoded PEM). Warden never holds the
+    # signing key.
+    merchanthub_identity_verify_key: str = Field(min_length=1)
+    identity_issuer: str = Field(default="merchanthub-demo", pattern=r"^[a-z][a-z0-9-]{2,62}$")
+    identity_audience: str = Field(default="warden", pattern=r"^[a-z][a-z0-9-]{2,62}$")
+    identity_service_slug: str = Field(default="merchanthub", pattern=r"^[a-z][a-z0-9-]{1,62}$")
+    consent_url_base: str = "http://127.0.0.1:5173/consent/"
+    consent_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    delegation_max_ttl_seconds: int = Field(default=86400, ge=60, le=86400)
+    task_default_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    task_max_ttl_seconds: int = Field(default=3600, ge=60, le=3600)
+
     admin_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
     agent_credential_default_ttl_seconds: int = Field(default=86400, ge=60)
     agent_credential_max_ttl_seconds: int = Field(default=604800, ge=60, le=2_592_000)
@@ -70,6 +99,20 @@ class Settings(BaseSettings):
             return normalize_origin(value)
         except InvalidOrigin:
             raise ValueError("must be an http(s) origin without path, query or credentials") from None
+
+    @field_validator("merchanthub_identity_verify_key")
+    @classmethod
+    def _verify_key_valid(cls, value: str) -> str:
+        load_ed25519_public_key(value)  # raises ValueError with a fixed message
+        return value
+
+    @field_validator("consent_url_base")
+    @classmethod
+    def _consent_url_valid(cls, value: str) -> str:
+        origin, _, rest = value.partition("://")
+        if origin not in ("http", "https") or not value.endswith("/") or any(c in value for c in "?#\\ "):
+            raise ValueError("must be an http(s) URL ending with /")
+        return value
 
     @field_validator("admin_allowed_origins")
     @classmethod
@@ -112,6 +155,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _credential_ttl(self) -> "Settings":
+        if self.task_default_ttl_seconds > self.task_max_ttl_seconds:
+            raise ValueError("TASK_DEFAULT_TTL_SECONDS must not exceed the maximum")
         if self.agent_credential_default_ttl_seconds > self.agent_credential_max_ttl_seconds:
             raise ValueError("AGENT_CREDENTIAL_DEFAULT_TTL_SECONDS must not exceed the maximum")
         return self

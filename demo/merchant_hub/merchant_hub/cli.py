@@ -19,7 +19,7 @@ async def _run(command: str) -> str:
             await init_schema(engine)
             return "schema ready"
         async with session_factory(engine)() as session:
-            await seed(session)
+            await seed(session, load_settings())
         return "seed applied (existing rows left unchanged)"
     finally:
         await engine.dispose()

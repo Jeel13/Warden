@@ -4,7 +4,7 @@ Alembic: MerchantHub is a demonstration service). `init_schema` only creates mis
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, func, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -18,9 +18,15 @@ class Base(DeclarativeBase):
 
 class Customer(Base):
     __tablename__ = "customers"
-    __table_args__ = (CheckConstraint("id ~ '^[a-z0-9_]{1,64}$'", name="ck_customers_id"),)
+    __table_args__ = (
+        CheckConstraint("id ~ '^[a-z0-9_]{1,64}$'", name="ck_customers_id"),
+        CheckConstraint("status in ('active','suspended')", name="ck_customers_status"),
+    )
     id: Mapped[str] = mapped_column(String, primary_key=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String, nullable=True)  # scrypt; null until seeded
+    status: Mapped[str] = mapped_column(String, nullable=False, default="active", server_default=text("'active'"))
+    refunds_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
 
 class Order(Base):
@@ -67,7 +73,18 @@ def session_factory(engine: AsyncEngine) -> async_sessionmaker:
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
+# Columns added after the first schema version. `init-schema` adds them to existing tables if missing.
+_ADDED_COLUMNS = [
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS password_hash text",
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active' "
+    "CONSTRAINT ck_customers_status CHECK (status in ('active','suspended'))",
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS refunds_enabled boolean NOT NULL DEFAULT true",
+]
+
+
 async def init_schema(engine: AsyncEngine) -> None:
-    """Create any missing tables. Idempotent. Never alters or drops existing tables."""
+    """Create missing tables and add missing columns. Idempotent. Never drops or rewrites data."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all, checkfirst=True)
+        for statement in _ADDED_COLUMNS:
+            await conn.execute(text(statement))

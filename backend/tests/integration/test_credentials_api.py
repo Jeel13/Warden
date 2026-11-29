@@ -9,7 +9,7 @@ from tests.integration.conftest import issue_credential, register_agent
 
 pytestmark = pytest.mark.integration
 A = "/api/v1/agents"
-SAFE_KEYS = {"id", "agent_id", "label", "created_at", "expires_at", "revoked_at", "status"}
+SAFE_KEYS = {"id", "agent_id", "label", "created_at", "expires_at", "revoked_at", "status", "purpose"}
 
 
 def ttl_seconds(cred) -> int:

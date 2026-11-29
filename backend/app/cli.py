@@ -18,6 +18,7 @@ from app.identity.provisioning import load_provision_settings, provision_admin
 from app.core.database import create_engine, create_session_factory
 from app.organizations.models import Organization
 from app.organizations.seed import DEMO_ORG_SLUG, seed_demo_organization
+from app.delegation.demo_seed import seed_endpoint_controls
 from app.policies.demo_seed import seed_demo_policies
 from app.services.demo_seed import seed_merchanthub
 
@@ -33,6 +34,7 @@ async def _seed() -> tuple[str, int]:
             demo = await seed_demo_policies(
                 session, organization_id, default_ttl_seconds=settings.agent_credential_default_ttl_seconds,
                 max_ttl_seconds=settings.agent_credential_max_ttl_seconds)
+            controls = await seed_endpoint_controls(session, organization_id)
             await session.commit()
     finally:
         await engine.dispose()
@@ -43,7 +45,10 @@ async def _seed() -> tuple[str, int]:
     lines.append(f"demo agents and policies: {len(demo.created)} created, {len(demo.unchanged)} unchanged, {len(demo.drift)} drifted")
     lines += [f"  created: {item}" for item in demo.created]
     lines += [f"  DRIFT (left unchanged): {item}" for item in demo.drift]
-    return "\n".join(lines), (3 if report.drift or demo.drift else 0)
+    created, unchanged, drifted = controls
+    lines.append(f"execution controls: {len(created)} created, {len(unchanged)} unchanged, {len(drifted)} drifted")
+    lines += [f"  DRIFT (left unchanged): {item}" for item in drifted]
+    return "\n".join(lines), (3 if report.drift or demo.drift or drifted else 0)
 
 
 async def _provision_admin(update_password: bool) -> int:

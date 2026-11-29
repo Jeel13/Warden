@@ -53,7 +53,7 @@ async def test_delegated_credential_identifies_the_agent_only(make_tenant, probe
     assert r.json()["type"] == "delegated" and set(r.json()) == {"org", "agent", "credential", "type"}  # no customer authority
     async with engine.connect() as c:
         tables = {x[0] for x in await c.execute(text("select tablename from pg_tables where schemaname='public'"))}
-    assert not tables & {"delegations", "task_grants", "tasks", "approvals"}
+    assert not tables & {"tasks", "approvals"}
 
 
 async def test_revocation_takes_effect_on_the_very_next_request(make_tenant, probe):

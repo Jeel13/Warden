@@ -226,3 +226,27 @@ def policy_body(world: PolicyWorld, agent=None, ops=("products.read",), rules=No
 @pytest.fixture
 async def world(make_tenant, settings):
     return await build_world(await make_tenant(), settings)
+
+
+# ---------------------------------------------------------------------------------------------
+# Real MerchantHub (isolated database) for delegated end-to-end tests
+# ---------------------------------------------------------------------------------------------
+@pytest.fixture(scope="session")
+async def hub_server():
+    from tests.integration.hub_harness import start_hub
+    hub, server, task = await start_hub()
+    yield hub
+    server.should_exit = True
+    await task
+    await hub.engine.dispose()
+
+
+@pytest.fixture
+async def hub(hub_server):
+    await hub_server.reset()
+    return hub_server
+
+
+@pytest.fixture
+def hub_settings(settings, hub_server):
+    return settings.model_copy(update={"merchanthub_base_url": hub_server.base_url})

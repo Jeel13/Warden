@@ -26,7 +26,12 @@ from app.gateway.bodyschema import BodyInvalid, validate_body
 from app.gateway.contextparse import ContextInvalid, parse_resource_context
 from app.gateway.rawpath import GatewayPathError, parse_gateway_path
 from app.gateway.reasons import EXPLANATIONS, external_explanation, external_reason, is_early_final
-from app.gateway.recorder import PersistenceFailure, RequestRecorder
+from app.delegation.identity_client import IdentityUnavailable
+from app.gateway.delegated import (
+    Authority, Control, budget_problem, idempotency_scope, load_authority, load_control, request_hash,
+)
+from app.gateway.recorder import PersistenceFailure, RequestRecorder, ReservationRefused, ReservationRequest
+from app.delegation.models import BudgetReservation
 from app.gateway.upstream import (
     MAX_CONTEXT_BYTES, MAX_RESPONSE_BYTES, UpstreamClient, UpstreamInvalid, UpstreamNotSent, UpstreamUnknown,
 )
@@ -59,7 +64,7 @@ _RESOLUTION_ERRORS = {
 }
 _SYSTEM_DENIAL_API_CODE = {
     "policy_unavailable": "dependency_unavailable", "context_unavailable": "dependency_unavailable",
-    "destination_not_allowed": "dependency_unavailable",
+    "destination_not_allowed": "dependency_unavailable", "entitlement_unavailable": "dependency_unavailable",
     "context_invalid": "upstream_invalid_response",
 }
 
@@ -93,10 +98,15 @@ def _system_decision(code: str) -> Decision:
 
 
 class GatewayPipeline:
-    def __init__(self, *, settings: Settings, session_factory: async_sessionmaker[AsyncSession], upstream: UpstreamClient) -> None:
+    def __init__(self, *, settings: Settings, session_factory: async_sessionmaker[AsyncSession], upstream: UpstreamClient,
+                 identity=None) -> None:
         self._settings = settings
         self._factory = session_factory
         self._upstream = upstream
+        if identity is None:
+            from app.delegation.identity_client import IdentityClient
+            identity = IdentityClient(settings, upstream)
+        self._identity = identity
         self._allowed_origin = normalize_origin(settings.merchanthub_base_url)
 
     # ------------------------------------------------------------------ entry point
@@ -141,13 +151,26 @@ class GatewayPipeline:
     async def _run(self, request: Request, principal: AgentPrincipal, recorder: RequestRecorder) -> Response:
         slug, path = self._parse_path(request)
         route = await self._resolve(principal, recorder, slug, request.method, path)
-        validated = await self._validate_request(request, route)
+        control = await self._load_control(principal, route)
+        validated = await self._validate_request(request, route, control, principal)
         policies, agent_active = await self._load_authorization_inputs(principal, route, recorder)
+        authority = await self._load_authority(principal, route, validated, control, recorder)
 
-        base = self._context(principal, route, validated, resource=None, policies=policies, agent_active=agent_active)
-        early = evaluate(policies, base)
-        if early.kind is DecisionKind.DENY and is_early_final(early.reason_code):
+        def context(resource: Resource | None, entitlement_ok: bool) -> AuthorizationContext:
+            return self._context(principal, route, validated, resource=resource, policies=policies, agent_active=agent_active,
+                                 authority=authority, entitlement_ok=entitlement_ok)
+
+        # Deny early, before any upstream call, when the outcome cannot depend on the resource or entitlements.
+        early = evaluate(policies, context(None, False))
+        if early.kind is DecisionKind.DENY and is_early_final(early.reason_code) and early.reason_code != "boundary_customer_entitlement":
             await self._enforce(recorder, early)  # raises: DENY never dispatches
+
+        entitlement_ok = False
+        if authority is not None and authority.delegation.verified:
+            entitlement_ok = await self._entitlement(principal, authority, route, recorder)
+            early = evaluate(policies, context(None, entitlement_ok))
+            if early.kind is DecisionKind.DENY and is_early_final(early.reason_code):
+                await self._enforce(recorder, early)
 
         resource: Resource | None = None
         if route.endpoint.resource_context is not None:
@@ -155,10 +178,68 @@ class GatewayPipeline:
                 resource = await self._fetch_context(route, validated, principal, recorder.request_id)
             except ContextFailure as failure:
                 await self._enforce(recorder, _system_decision(failure.reason_code))
-        decision = evaluate(policies, self._context(
-            principal, route, validated, resource=resource, policies=policies, agent_active=agent_active))
-        await self._enforce(recorder, decision)
-        return await self._dispatch(request, principal, recorder, route, validated)
+            if authority is not None and authority.subject is not None and resource.owner_id != authority.subject:
+                await self._enforce(recorder, _system_decision("resource_not_owned"))  # looks like no_matching_allow externally
+        decision = evaluate(policies, context(resource, entitlement_ok))
+
+        reservation = None
+        if decision.kind is not DecisionKind.DENY and authority is not None and control is not None and control.budget_field:
+            reservation = await self._budget_check(principal, recorder, route, validated, authority, control)
+        await self._enforce(recorder, decision, reservation if decision.kind is DecisionKind.ALLOW else None)
+        return await self._dispatch(request, principal, recorder, route, validated, authority=authority, control=control,
+                                    reservation=reservation)
+
+    async def _load_control(self, principal: AgentPrincipal, route: Route) -> Control | None:
+        try:
+            async with self._factory() as session:
+                return await load_control(session, principal, route)
+        except Exception:
+            raise Reject("dependency_unavailable", "control_unavailable") from None
+
+    async def _load_authority(
+        self, principal: AgentPrincipal, route: Route, validated: "ValidatedRequest", control: Control | None, recorder: RequestRecorder
+    ) -> Authority | None:
+        if principal.agent_type is not AgentType.DELEGATED:
+            return None
+        try:
+            async with self._factory() as session:
+                authority = await load_authority(session, principal, route, validated.path_params, control)
+        except Exception:
+            await self._enforce(recorder, _system_decision("policy_unavailable"))
+            raise
+        recorder.delegation_id, recorder.task_grant_id = authority.delegation_id, authority.task_grant_id
+        return authority
+
+    async def _entitlement(self, principal: AgentPrincipal, authority: Authority, route: Route, recorder: RequestRecorder) -> bool:
+        """Current, authoritative customer entitlements, re-read on every delegated request."""
+        try:
+            entitlements = await self._identity.entitlements(authority.subject, recorder.request_id)
+        except IdentityUnavailable:
+            await self._enforce(recorder, _system_decision("entitlement_unavailable"))
+            raise
+        return entitlements.active and route.endpoint.operation_id in entitlements.operations
+
+    async def _budget_check(
+        self, principal: AgentPrincipal, recorder: RequestRecorder, route: Route, validated: "ValidatedRequest",
+        authority: Authority, control: Control,
+    ) -> ReservationRequest:
+        """Idempotency and budget eligibility (read-only). ALLOW then reserves atomically; REVIEW only checks."""
+        assert validated.body is not None and validated.client_idempotency_key is not None
+        amount = validated.body.get(control.budget_field)
+        if type(amount) is not int or amount < 1:
+            raise Reject("invalid_request", "budget_amount")
+        scope = idempotency_scope(principal, authority, route.endpoint.operation_id, validated.client_idempotency_key)
+        digest = request_hash(route.endpoint.operation_id, validated.path_params, validated.body)
+        async with self._factory() as session:
+            existing = await session.scalar(select(BudgetReservation).where(BudgetReservation.idempotency_scope == scope))
+        if existing is not None:
+            raise Reject("duplicate_request" if existing.request_hash == digest else "idempotency_key_conflict", "idempotency")
+        problem = budget_problem(amount, authority.delegation_budget, needs_operations=False)
+        if problem is None and (control.requires_task or authority.task_budget is not None):
+            problem = budget_problem(amount, authority.task_budget, needs_operations=True)
+        if problem is not None:
+            await self._enforce(recorder, _system_decision(problem))
+        return ReservationRequest(authority.delegation_id, authority.task_grant_id, amount, scope, digest)
 
     def _parse_path(self, request: Request) -> tuple[str, str]:
         try:
@@ -178,7 +259,8 @@ class GatewayPipeline:
         return route
 
     # ------------------------------------------------------------------ step 4: request validation
-    async def _validate_request(self, request: Request, route: Route) -> ValidatedRequest:
+    async def _validate_request(self, request: Request, route: Route, control: Control | None = None,
+                                principal: AgentPrincipal | None = None) -> ValidatedRequest:
         if request.scope.get("query_string"):
             raise Reject("invalid_query", "query_not_supported")  # no operation declares query parameters
         method = request.method
@@ -188,6 +270,11 @@ class GatewayPipeline:
                 client_key = parse_client_idempotency_key(request.headers.getlist("idempotency-key"))
             except InvalidIdempotencyKey:
                 raise Reject("invalid_request", "idempotency_key") from None
+        # Only credentials that can carry customer authority can consume a budget; others are denied later anyway.
+        budget_consuming = (control is not None and control.budget_field is not None and principal is not None
+                            and principal.purpose in ("delegated", "task"))
+        if budget_consuming and client_key is None:
+            raise Reject("idempotency_key_required", "idempotency_key_missing")
 
         schema = route.endpoint.request_schema
         params = dict(route.endpoint.path_params)
@@ -240,7 +327,7 @@ class GatewayPipeline:
 
     def _context(
         self, principal: AgentPrincipal, route: Route, validated: ValidatedRequest, *, resource: Resource | None,
-        policies: list[Policy], agent_active: bool,
+        policies: list[Policy], agent_active: bool, authority: Authority | None = None, entitlement_ok: bool = False,
     ) -> AuthorizationContext:
         org = str(principal.organization_id)
         # Hard boundaries come from checks against stored state, never constants.
@@ -250,20 +337,26 @@ class GatewayPipeline:
         )
         boundaries = [HardBoundary(BoundaryKind.ORGANIZATION, organization_ok), HardBoundary(BoundaryKind.AGENT_SCOPE, agent_active)]
         delegated = principal.agent_type is AgentType.DELEGATED
+        subject = None
         if delegated:
-            # No verified delegation exists yet (Specification 06), so the entitlement boundary cannot be satisfied.
-            boundaries.append(HardBoundary(BoundaryKind.CUSTOMER_ENTITLEMENT, False))
-            delegation = DelegationContext(Applicability.REQUIRED, verified=False, user_id=None, operation_allowed=False)
+            if authority is None:  # pragma: no cover - delegated agents always get an authority object
+                authority = Authority(DelegationContext(Applicability.REQUIRED), TaskContext(Applicability.NOT_APPLICABLE),
+                                      None, None, None, None, None)
+            # Entitlement is satisfied only by a current, valid entitlement response for a verified delegation.
+            boundaries.append(HardBoundary(BoundaryKind.CUSTOMER_ENTITLEMENT, bool(entitlement_ok and authority.delegation.verified)))
+            delegation, task = authority.delegation, authority.task
+            subject = authority.subject
         else:
             delegation = DelegationContext(Applicability.NOT_APPLICABLE)  # explicitly not applicable, not missing
+            task = TaskContext(Applicability.NOT_APPLICABLE)  # tasks narrow delegations; independent agents have none
         return AuthorizationContext(
-            principal=Principal(org, str(principal.agent_id), str(principal.credential_id), principal.agent_type.value, None),
+            principal=Principal(org, str(principal.agent_id), str(principal.credential_id), principal.agent_type.value, subject),
             action=Action(str(route.service.id), str(route.endpoint.endpoint_id), route.endpoint.operation_id, route.endpoint.method),
             resource=resource,
             request=RequestData(validated.path_params, {}, validated.body),
             boundaries=tuple(boundaries),
             delegation=delegation,
-            task=TaskContext(Applicability.NOT_APPLICABLE),  # no operation is task-bound and no task model exists yet
+            task=task,
         )
 
     def _check_origin(self, route: Route) -> None:
@@ -305,8 +398,19 @@ class GatewayPipeline:
             raise ContextFailure("context_invalid") from None
 
     # ------------------------------------------------------------------ steps 10 and 11: decision enforcement
-    async def _enforce(self, recorder: RequestRecorder, decision: Decision) -> None:
-        """Persist the decision. Returns only for ALLOW (with the dispatch intent durably recorded)."""
+    async def _enforce(self, recorder: RequestRecorder, decision: Decision, reservation: ReservationRequest | None = None) -> None:
+        """Persist the decision. Returns only for ALLOW (with the dispatch intent, and any reservation, durable)."""
+        if decision.kind is DecisionKind.ALLOW and reservation is not None:
+            try:
+                await recorder.decision_with_reservation(decision, reservation)
+                return
+            except ReservationRefused as refused:
+                if refused.reason in ("duplicate_request", "idempotency_key_conflict"):
+                    raise Reject(refused.reason, "idempotency") from None  # never dispatched twice
+                decision = _system_decision(refused.reason)  # budget or authority changed: record a denial
+            except PersistenceFailure:
+                self._log("gateway.record_failed", recorder.request_id, "decision")
+                raise ApiError("dependency_unavailable") from None
         reason = decision.reason_code
         if decision.kind is DecisionKind.ALLOW:
             error_code = None
@@ -328,40 +432,55 @@ class GatewayPipeline:
 
     # ------------------------------------------------------------------ step 11 and 12: dispatch and outcome
     async def _dispatch(
-        self, request: Request, principal: AgentPrincipal, recorder: RequestRecorder, route: Route, validated: ValidatedRequest
+        self, request: Request, principal: AgentPrincipal, recorder: RequestRecorder, route: Route, validated: ValidatedRequest,
+        *, authority: Authority | None = None, control: Control | None = None, reservation: ReservationRequest | None = None,
     ) -> Response:
         method = route.endpoint.method
+        no_effect = control.no_effect_statuses if control is not None else frozenset()
         try:
             self._check_origin(route)
             url = self._allowed_origin + render_template(route.endpoint.path_template, validated.path_params)
         except (ContextFailure, InvalidPath):
-            await self._record_outcome(recorder, "failed_pre_dispatch", reason="destination_not_allowed", error_code="upstream_unavailable")
+            await self._record_outcome(recorder, "failed_pre_dispatch", reason="destination_not_allowed", error_code="upstream_unavailable",
+                                       settlement="release")
             raise ApiError("upstream_unavailable", extra={"execution_status": "failed_pre_dispatch"}) from None
         key = None
-        if method in MUTATING_METHODS:
+        if reservation is not None:
+            key = "wk-" + reservation.idempotency_scope[:48]  # stable for the same delegated request and authority
+        elif method in MUTATING_METHODS:
             key = derive_idempotency_key(principal.organization_id, principal.agent_id, validated.client_idempotency_key, recorder.request_id)
+        customer = authority.subject if authority is not None and authority.delegation.verified else None
         headers = build_upstream_headers(
             service_credential=self._settings.merchanthub_service_credential.get_secret_value(),
             organization_id=principal.organization_id, agent_id=principal.agent_id, request_id=recorder.request_id,
-            method=method, has_body=validated.body_bytes is not None, idempotency_key=key)
+            method=method, has_body=validated.body_bytes is not None, idempotency_key=key, customer_id=customer)
         try:
             response = await self._upstream.request(  # no transaction is open here
                 method, url, headers, validated.body_bytes, timeout_seconds=route.service.timeout_ms / 1000,
                 max_bytes=MAX_RESPONSE_BYTES)
         except UpstreamNotSent:
-            await self._record_outcome(recorder, "failed_pre_dispatch", reason="connection_failed", error_code="upstream_unavailable")
+            await self._record_outcome(recorder, "failed_pre_dispatch", reason="connection_failed", error_code="upstream_unavailable",
+                                       settlement="release")
             raise ApiError("upstream_unavailable", extra={"execution_status": "failed_pre_dispatch"}) from None
         except UpstreamUnknown as exc:
-            await self._record_outcome(recorder, "unknown", reason=str(exc)[:64], error_code="upstream_timeout")
+            # Sending began: the operation may have run. The reservation is retained, never released.
+            await self._record_outcome(recorder, "unknown", reason=str(exc)[:64], error_code="upstream_timeout", settlement="retain")
             raise ApiError("upstream_timeout", extra={"execution_status": "unknown"}) from None
         except UpstreamInvalid as exc:
             await self._record_outcome(recorder, "confirmed_response", upstream_status=exc.status, reason=exc.reason,
-                                       error_code="upstream_invalid_response")
+                                       error_code="upstream_invalid_response", settlement="retain")
             raise ApiError("upstream_invalid_response", extra={"execution_status": "confirmed_response"}) from None
-        await self._record_outcome(recorder, "confirmed_response", upstream_status=response.status)
+        if 200 <= response.status < 300:
+            settlement = "consume"
+        elif response.status in no_effect:
+            settlement = "release"  # the upstream contract guarantees no mutation for these statuses
+        else:
+            settlement = "retain"
+        await self._record_outcome(recorder, "confirmed_response", upstream_status=response.status, settlement=settlement)
         return Response(content=response.body, status_code=response.status, media_type="application/json")
 
     async def _record_outcome(self, recorder: RequestRecorder, status: str, **kwargs: Any) -> None:
+        # On failure here, the reservation (if any) stays `reserved`: retained, never released.
         try:
             await recorder.outcome(status, **kwargs)
         except PersistenceFailure:

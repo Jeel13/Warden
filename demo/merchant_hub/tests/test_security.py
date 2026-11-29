@@ -9,6 +9,7 @@ ROUTES = [
     ("POST", "/orders/1042/refund"), ("DELETE", "/orders/1042"), ("GET", "/customers/customer_001"),
     ("GET", "/reports/revenue"), ("GET", "/internal/context/orders/1042"),
     ("GET", "/internal/context/customers/customer_001"),
+    ("GET", "/internal/context/customers/customer_001/entitlements"), ("POST", "/internal/identity/assertions"),
     ("GET", "/no-such-route"), ("POST", "/health"), ("GET", "/health/"), ("GET", "/docs"), ("GET", "/openapi.json"),
 ]
 

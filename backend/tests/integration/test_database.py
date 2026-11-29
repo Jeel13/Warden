@@ -35,7 +35,9 @@ async def test_organizations_schema(engine):
     }
     assert unique == 1
     assert tables == {"organizations", "alembic_version", "services", "endpoints", "audit_events",
-                      "administrators", "admin_sessions", "agents", "credentials", "policies", "api_requests"}
+                      "administrators", "admin_sessions", "agents", "credentials", "policies", "api_requests", "external_users",
+                      "used_assertions", "consent_sessions", "customer_sessions", "delegations", "task_grants",
+                      "endpoint_controls", "budget_reservations"}
 
 
 async def test_migration_is_repeatable(migrated_database):

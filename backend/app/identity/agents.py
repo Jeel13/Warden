@@ -42,7 +42,7 @@ def to_read(credential: Credential, now: datetime | None = None) -> CredentialRe
     return CredentialRead(
         id=credential.id, agent_id=credential.agent_id, label=credential.label, created_at=credential.created_at,
         expires_at=credential.expires_at, revoked_at=credential.revoked_at,
-        status=credential_status(credential, now or datetime.now(UTC)),
+        status=credential_status(credential, now or datetime.now(UTC)), purpose=credential.purpose,
     )
 
 
@@ -119,12 +119,15 @@ class AgentService:
         credential = Credential(
             organization_id=self._org, agent_id=agent.id, token_hash=hash_token(token), label=data.label,
             created_at=now, expires_at=now + timedelta(seconds=ttl),
+            # The administrator API issues only identity-level credentials. Delegated and task credentials come
+            # only from customer consent and task grants.
+            purpose="independent" if agent.agent_type == "independent" else "bootstrap",
         )
         self._s.add(credential)
         await self._s.flush()
         await audit.record(self._s, ctx, organization_id=self._org, event_type="credential.issued",
                            target_type="credential", target_id=credential.id,
-                           metadata={"agent_id": str(agent.id), "ttl_seconds": ttl})
+                           metadata={"agent_id": str(agent.id), "ttl_seconds": ttl, "purpose": credential.purpose})
         return credential, token
 
     async def list_credentials(self, agent_id: uuid.UUID) -> list[Credential]:

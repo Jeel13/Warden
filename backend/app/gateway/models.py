@@ -28,6 +28,10 @@ class ApiRequest(Base):
         CheckConstraint("latency_ms is null or latency_ms >= 0", name="ck_api_requests_latency"),
         Index("ix_api_requests_org_created", "organization_id", "created_at"),
         Index("ix_api_requests_agent_created", "agent_id", "created_at"),
+        ForeignKeyConstraint(["organization_id", "delegation_id"], ["delegations.organization_id", "delegations.id"],
+                             name="fk_api_requests_delegation_org"),
+        ForeignKeyConstraint(["organization_id", "task_grant_id"], ["task_grants.organization_id", "task_grants.id"],
+                             name="fk_api_requests_task_org"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)  # the server-generated request ID
@@ -47,3 +51,5 @@ class ApiRequest(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delegation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    task_grant_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))

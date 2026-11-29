@@ -9,6 +9,7 @@ APPROVED_ROUTES = {
     ("GET", "/orders/{order_id}/tracking"), ("POST", "/orders/{order_id}/refund"), ("DELETE", "/orders/{order_id}"),
     ("GET", "/customers/{customer_id}"), ("GET", "/reports/revenue"),
     ("GET", "/internal/context/orders/{order_id}"), ("GET", "/internal/context/customers/{customer_id}"),
+    ("GET", "/internal/context/customers/{customer_id}/entitlements"), ("POST", "/internal/identity/assertions"),
 }
 
 
@@ -32,14 +33,14 @@ async def test_no_reset_or_management_paths(client):
             assert (await client.request(method, path)).status_code in (404, 405)
 
 
-async def test_init_schema_and_seed_are_idempotent_and_keep_refunds(client, engine):
+async def test_init_schema_and_seed_are_idempotent_and_keep_refunds(client, engine, settings):
     await init_schema(engine)
     await init_schema(engine)
     await client.post("/orders/1042/refund", json={"amount_cents": 2500, "currency": "USD"},
                       headers={"Idempotency-Key": "seed-test-key-000001"})
     async with session_factory(engine)() as session:
-        await seed(session)
-        await seed(session)
+        await seed(session, settings)
+        await seed(session, settings)
     async with engine.connect() as conn:
         counts = (await conn.execute(text("select (select count(*) from customers), (select count(*) from orders), "
                                           "(select count(*) from refunds), (select refunded_cents from orders where id=1042)"))).one()

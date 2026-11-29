@@ -3,3 +3,5 @@ uvicorn
 pydantic-settings
 sqlalchemy[asyncio]
 psycopg[binary]
+pyjwt
+cryptography

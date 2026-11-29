@@ -130,7 +130,8 @@ def _fix_ownership(cfg: AdminSettings, dbname: str, owner: str, log: Callable[[s
 def provision(cfg: AdminSettings, include_test_databases: bool, log: Callable[[str], None] = print) -> None:
     targets = [(cfg.postgres_db, cfg.postgres_user), (cfg.merchanthub_db_name, cfg.merchanthub_db_user)]
     if include_test_databases:
-        targets += [("warden_test", cfg.postgres_user), ("merchanthub_test", cfg.merchanthub_db_user)]
+        targets += [("warden_test", cfg.postgres_user), ("merchanthub_test", cfg.merchanthub_db_user),
+                    ("merchanthub_e2e", cfg.merchanthub_db_user)]
     with connect(cfg, "postgres") as conn:
         _ensure_role(conn, cfg.postgres_user, cfg.postgres_password, log)
         _ensure_role(conn, cfg.merchanthub_db_user, cfg.merchanthub_db_password, log)

@@ -43,6 +43,13 @@ MESSAGES = {
     "upstream_timeout": "The upstream service did not respond in time.",
     "upstream_invalid_response": "The upstream response was not valid.",
     "outcome_unrecorded": "The outcome of the request could not be recorded.",
+    "invalid_grant": "The authorization code or request is not valid.",
+    "entitlement_insufficient": "The customer is not entitled to the requested scope.",
+    "scope_exceeded": "The requested scope exceeds the available authority.",
+    "invalid_scope": "The requested scope is not valid.",
+    "idempotency_key_required": "An Idempotency-Key header is required for this operation.",
+    "duplicate_request": "This request was already submitted with the same idempotency key.",
+    "idempotency_key_conflict": "The idempotency key was already used for a different request.",
 }
 STATUS_CODES = {404: "not_found", 405: "method_not_allowed"}
 # Reason code to HTTP status for ApiError and registry errors.
@@ -57,6 +64,8 @@ CODE_STATUS = {
     "payload_too_large": 413, "access_denied": 403, "approval_required": 403, "upstream_unavailable": 502,
     "upstream_timeout": 504, "upstream_invalid_response": 502, "outcome_unrecorded": 500,
     "dependency_unavailable": 503, "method_not_allowed": 405,
+    "invalid_grant": 400, "entitlement_insufficient": 409, "scope_exceeded": 422, "invalid_scope": 422,
+    "idempotency_key_required": 422, "duplicate_request": 409, "idempotency_key_conflict": 409,
 }
 
 

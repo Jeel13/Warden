@@ -56,6 +56,20 @@ async def fixture_delegations(session, organization_id: uuid.UUID, row: DemoSess
             ExternalUser.subject.in_(fixture_subjects(row))).order_by(Delegation.created_at))).all())
 
 
+async def session_delegations(session, organization_id: uuid.UUID, row: DemoSession) -> list[Delegation]:
+    """For cleanup: the fixture customers' delegations plus any delegation that came from a consent request started
+    with this session's own bootstrap credential, whoever approved it. Authority must never outlive the session."""
+    credentials = [uuid.UUID(e["credential_id"]) for e in row.credential_ids]
+    by_consent = []
+    if credentials:
+        by_consent = list((await session.scalars(select(Delegation).join(
+            ConsentSession, ConsentSession.id == Delegation.consent_session_id).where(
+            Delegation.organization_id == organization_id, ConsentSession.organization_id == organization_id,
+            ConsentSession.credential_id.in_(credentials)))).all())
+    found = {d.id: d for d in [*await fixture_delegations(session, organization_id, row), *by_consent]}
+    return list(found.values())
+
+
 async def scope_for(session, row: DemoSession, operator_id: uuid.UUID) -> Scope:
     credentials = frozenset(uuid.UUID(e["credential_id"]) for e in row.credential_ids)
     delegations = frozenset(d.id for d in await fixture_delegations(session, row.organization_id, row))

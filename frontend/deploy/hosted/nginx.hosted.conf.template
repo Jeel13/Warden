@@ -1,0 +1,259 @@
+# Warden hosted judge demonstration (Specification 10). Public ingress for exactly one domain.
+# ${PUBLIC_DOMAIN} and ${HSTS_MAX_AGE} are substituted at container start; nginx variables are left alone.
+#
+# Public surface (ports 80 and 443): an explicit allowlist. Everything else is 404 (or 444 for unknown hosts).
+#   GET  /                                            302 to /playground
+#   GET  /playground, /consent/<uuid>                 the single-page app (visitor playground, customer consent)
+#   GET  /assets/<file>                               built, content-hashed assets
+#   GET  /favicon.ico                                 204 (browsers request it automatically)
+#   GET  /health/ready                                {"status": ...} only, for uptime monitoring
+#   GET  /api/v1/demo/availability                    is the slot free (no other information)
+#   GET|POST /api/v1/demo/session                     read the visitor session / acquire it with the access code
+#   POST /api/v1/demo/session/end                     end the visitor session
+#   POST /api/v1/demo/steps/<step>                    run one fixed step (server-side enum)
+#   POST /api/v1/demo/approvals/<uuid>/approve|reject the visitor's decision on its own session's approval
+#   GET  /api/v1/demo/approvals/<uuid>, /requests, /requests/<uuid>, /delegation, /audit   session-scoped evidence
+#   POST /api/v1/customer/login                       the fictional customer signs in on the consent page
+#   GET  /api/v1/customer/consents/<uuid>             the exact consent shown to the customer
+#   POST /api/v1/customer/consents/<uuid>/approve|reject   the customer's decision
+#   GET  /.well-known/acme-challenge/<token> (port 80 only)   Let's Encrypt HTTP-01
+# Not public: administrator sign-in and every management API, the dashboard, the gateway, agent APIs, customer
+# delegation management, documentation, /health/live, MerchantHub (never proxied at all).
+#
+# Owner listener (port 8443, published on the host's loopback only, reached through an SSH tunnel): the full
+# dashboard and APIs, exactly like the local production frontend. It is a different port, so no Host, SNI or
+# header on ports 80 and 443 can select it.
+server_tokens off;
+
+map $request_uri $warden_ambiguous {
+    default 0;
+    # Raw request target, before nginx normalizes anything: dot segments, encoded dots, slashes, backslashes, NUL.
+    "~*(^|/)\.\.?(/|\?|#|$)" 1;
+    "~*%2e|%2f|%5c|%00" 1;
+    "~\\\\" 1;
+}
+# No public route takes a query string.
+map $request_uri $warden_has_query {
+    default 0;
+    "~\?" 1;
+}
+# Only access-code attempts count against the acquisition limit.
+map $request_method $warden_acquire_key {
+    default "";
+    POST $binary_remote_addr;
+}
+
+limit_req_zone $binary_remote_addr zone=warden_general:10m rate=20r/s;
+limit_req_zone $binary_remote_addr zone=warden_demo:10m rate=300r/m;
+limit_req_zone $warden_acquire_key zone=warden_acquire:10m rate=5r/m;
+limit_req_zone $binary_remote_addr zone=warden_customer_login:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=warden_perip:10m;
+limit_req_status 429;
+limit_conn_status 429;
+
+client_header_timeout 10s;
+client_body_timeout 10s;
+send_timeout 30s;
+client_header_buffer_size 2k;
+large_client_header_buffers 4 8k;
+
+# ------------------------------------------------------------------ port 80
+server {
+    listen 80 default_server;
+    server_name _;
+    return 444;  # unknown host: close the connection
+}
+server {
+    listen 80;
+    server_name ${PUBLIC_DOMAIN};
+    keepalive_timeout 15s;
+    limit_conn warden_perip 20;
+    if ($host != "${PUBLIC_DOMAIN}") { return 444; }
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / {
+        return 301 https://${PUBLIC_DOMAIN}$request_uri;
+    }
+}
+
+# ------------------------------------------------------------------ port 443, public
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;  # unknown or missing SNI: no certificate, no response
+    return 444;               # the right SNI but another Host (or an absolute-form target): close the connection
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${PUBLIC_DOMAIN};
+    ssl_certificate     /etc/letsencrypt/live/${PUBLIC_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${PUBLIC_DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:WardenTLS:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    client_max_body_size 16k;  # the largest public body is a few hundred bytes
+    keepalive_timeout 15s;
+    limit_conn warden_perip 20;
+    limit_req zone=warden_general burst=40 nodelay;
+    root /usr/share/nginx/html;
+    default_type application/json;
+    error_page 400 /__error/400;
+    error_page 403 405 /__error/403;
+    error_page 404 /__error/404;
+    error_page 413 /__error/413;
+    error_page 429 /__error/429;
+    error_page 500 502 503 504 /__error/503;
+    include /etc/nginx/warden/headers.conf;
+
+    # 1. Exact Host (the SNI already matched), then the raw target, then no query strings.
+    if ($host != "${PUBLIC_DOMAIN}") { return 444; }
+    if ($warden_ambiguous) { return 400; }
+    if ($warden_has_query) { return 400; }
+
+    # 2. Pages and assets.
+    location = / { return 302 /playground; }
+    location = /playground {
+        include /etc/nginx/warden/html.conf;
+        try_files /index.html =404;
+    }
+    location ~ "^/consent/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" {
+        include /etc/nginx/warden/html.conf;
+        try_files /index.html =404;
+    }
+    location ^~ /assets/ {
+        limit_except GET { deny all; }
+        default_type application/octet-stream;
+        include /etc/nginx/warden/headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+    location = /favicon.ico {
+        access_log off;
+        return 204;  # browsers ask for it; the app has no icon
+    }
+    location = /health/ready {
+        limit_except GET { deny all; }
+        include /etc/nginx/warden/proxy.conf;
+    }
+
+    # 3. Visitor APIs (the backend authenticates the visitor cookie, CSRF and the exact Origin).
+    location = /api/v1/demo/availability {
+        limit_except GET { deny all; }
+        limit_req zone=warden_demo burst=100 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location = /api/v1/demo/session {
+        limit_except GET POST { deny all; }
+        limit_req zone=warden_acquire burst=5 nodelay;
+        limit_req zone=warden_demo burst=100 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location = /api/v1/demo/session/end {
+        limit_except POST { deny all; }  # only the general limit: ending a session must always be possible
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location ~ "^/api/v1/demo/steps/[a-z_]{1,40}$" {
+        limit_except POST { deny all; }
+        limit_req zone=warden_demo burst=100 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location ~ "^/api/v1/demo/approvals/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(approve|reject)$" {
+        limit_except POST { deny all; }
+        limit_req zone=warden_demo burst=100 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location ~ "^/api/v1/demo/(approvals|requests)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" {
+        limit_except GET { deny all; }
+        limit_req zone=warden_demo burst=100 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location ~ "^/api/v1/demo/(requests|delegation|audit)$" {
+        limit_except GET { deny all; }
+        limit_req zone=warden_demo burst=100 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+
+    # 4. The customer consent page's APIs only (no delegation management, no session listing, no logout).
+    location = /api/v1/customer/login {
+        limit_except POST { deny all; }
+        limit_req zone=warden_customer_login burst=5 nodelay;
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location ~ "^/api/v1/customer/consents/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" {
+        limit_except GET { deny all; }
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location ~ "^/api/v1/customer/consents/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(approve|reject)$" {
+        limit_except POST { deny all; }
+        include /etc/nginx/warden/proxy.conf;
+    }
+
+    # 5. Fixed JSON error bodies (no nginx version, no echo of the request).
+    location ^~ /__error/ {
+        internal;
+        include /etc/nginx/warden/headers.conf;
+        add_header Cache-Control "no-store" always;
+        location = /__error/400 { return 400 '{"error":{"code":"invalid_path","message":"The request is not accepted."}}'; }
+        location = /__error/403 { return 403 '{"error":{"code":"method_not_allowed","message":"Method not allowed."}}'; }
+        location = /__error/404 { return 404 '{"error":{"code":"not_found","message":"Resource not found."}}'; }
+        location = /__error/413 { return 413 '{"error":{"code":"payload_too_large","message":"The request body is too large."}}'; }
+        location = /__error/429 { return 429 '{"error":{"code":"rate_limited","message":"Too many requests. Try again later."}}'; }
+        location = /__error/503 { return 503 '{"error":{"code":"dependency_unavailable","message":"The demonstration is temporarily unavailable."}}'; }
+    }
+
+    # 6. Everything else, including the gateway, every management API and administrator sign-in.
+    location / { return 404; }
+}
+
+# ------------------------------------------------------------------ port 8443, owner only (SSH tunnel)
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name _;
+    ssl_certificate     /etc/nginx/owner-tls/cert.pem;
+    ssl_certificate_key /etc/nginx/owner-tls/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    merge_slashes on;
+    client_max_body_size 64k;
+    root /usr/share/nginx/html;
+    default_type application/json;
+    include /etc/nginx/warden/headers-owner.conf;
+    if ($warden_ambiguous) {
+        return 400 '{"error":{"code":"invalid_path","message":"Ambiguous paths are not accepted."}}';
+    }
+    location ~* ^/gateway(/|$) {
+        return 404 '{"error":{"code":"not_found","message":"The gateway is not served by the hosted demonstration."}}';
+    }
+    location /api/ {
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location /health/ {
+        include /etc/nginx/warden/proxy.conf;
+    }
+    location /assets/ {
+        default_type application/octet-stream;
+        include /etc/nginx/warden/headers-owner.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+    location / {
+        default_type text/html;
+        include /etc/nginx/warden/headers-owner.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+}
+
+# ------------------------------------------------------------------ container health (inside the container only)
+server {
+    listen 127.0.0.1:8081;
+    access_log off;
+    location = /nginx-health { default_type text/plain; return 200 "ok"; }
+    location / { return 404; }
+}

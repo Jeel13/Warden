@@ -24,7 +24,7 @@ from app.audit.service import AuditContext, audit
 from app.core.errors import ApiError
 from app.delegation import service as delegation_service
 from app.demo.accesscode import verify_code
-from app.demo.evidence import fixture_delegations
+from app.demo.evidence import session_delegations
 from app.demo.hub import DemoHubClient, HubUnavailable
 from app.demo.models import LIVE, DemoControl, DemoSession
 from app.identity.agents import AgentService
@@ -40,6 +40,7 @@ TOKEN_PREFIX = "wdv_"
 PROVISIONING_GRACE = timedelta(minutes=2)
 FAILURES_WINDOW_SECONDS, FAILURES_LIMIT, COOLDOWN_SECONDS = 600, 30, 60
 STEP_LOCK_TIMEOUT = 45.0
+PROCESS_LOCK_KEY = 0x5761726465_6E44  # "WardenD": one demonstration process per database
 AGENT_NAMES = {"scout": "Inventory Scout", "assistant": "Shopping Assistant"}
 
 
@@ -72,6 +73,33 @@ class DemoService:
         self.hub = DemoHubClient(self._settings, app.state.upstream)
         from app.demo.runner import ScenarioRunner
         self.runner = ScenarioRunner(self)
+
+    # ------------------------------------------------------------------ single process
+    async def claim_single_process(self) -> None:
+        """The vault, the step locks and in-flight work live in this process. A PostgreSQL advisory lock, held on a
+        dedicated connection for the process's lifetime, makes a second worker or container fail at startup instead
+        of silently serving sessions it cannot see."""
+        from sqlalchemy import text
+        connection = await self._app.state.engine.connect()
+        try:
+            claimed = await connection.scalar(text("select pg_try_advisory_lock(:key)"), {"key": PROCESS_LOCK_KEY})
+        except Exception:
+            await connection.close()
+            raise
+        if not claimed:
+            await connection.close()
+            raise RuntimeError("another Warden process already serves the demonstration: run exactly one backend worker")
+        self._process_lock = connection
+
+    async def release_single_process(self) -> None:
+        connection = getattr(self, "_process_lock", None)
+        if connection is not None:
+            from sqlalchemy import text
+            self._process_lock = None
+            try:  # a pooled connection outlives close(): unlock explicitly
+                await connection.scalar(text("select pg_advisory_unlock(:key)"), {"key": PROCESS_LOCK_KEY})
+            finally:
+                await connection.close()
 
     # ------------------------------------------------------------------ helpers
     def lock_for(self, session_id: uuid.UUID) -> asyncio.Lock:
@@ -130,8 +158,13 @@ class DemoService:
         async with self._factory() as session:
             live = await session.scalar(select(DemoSession).where(DemoSession.status.in_(LIVE)))
         if live is None or self._stale(live, now):
-            return {"available": True, "retry_after_seconds": None}
-        return {"available": False, "retry_after_seconds": self._remaining(live, now)}
+            async with self._factory() as session:
+                try:  # the same limit acquisition applies: never advertise a slot that would be refused
+                    await self._check_capacity(session, now)
+                except ApiError as exc:
+                    return {"available": False, "retry_after_seconds": exc.extra["retry_after_seconds"], "reason": "capacity"}
+            return {"available": True, "retry_after_seconds": None, "reason": None}
+        return {"available": False, "retry_after_seconds": self._remaining(live, now), "reason": "busy"}
 
     def _remaining(self, row: DemoSession, now: datetime) -> int:
         idle_end = row.last_seen_at + timedelta(seconds=self._settings.demo_idle_seconds)
@@ -327,8 +360,8 @@ class DemoService:
                 except ApiError as exc:
                     if exc.code not in ("invalid_transition", "not_found"):
                         raise
-            # Every delegation of this session's fictional customers, whether or not the runner recorded it.
-            delegations = await fixture_delegations(session, operator.organization_id, row)
+            # Every delegation of this session's fictional customers or started by its bootstrap credential.
+            delegations = await session_delegations(session, operator.organization_id, row)
             ids = [d.id for d in delegations]
             for d in delegations:
                 if d.status == "active":

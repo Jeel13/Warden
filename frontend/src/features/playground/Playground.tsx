@@ -177,6 +177,11 @@ function Landing({ notice, onStarted }: { notice?: string; onStarted: (s: DemoSe
             {notice && <Notice tone="muted">{notice}</Notice>}
             {availability === null ? null : availability.available ? (
               <Notice tone="good">Available now.</Notice>
+            ) : availability.reason === "capacity" ? (
+              <Notice tone="warn">
+                The demonstration has reached its session limit for now. Please try again in about{" "}
+                {Math.max(1, Math.ceil((availability.retry_after_seconds ?? 60) / 60))} minute(s).
+              </Notice>
             ) : (
               <Notice tone="warn">
                 Another judge is using the demonstration. One person at a time. It should be free again in about{" "}

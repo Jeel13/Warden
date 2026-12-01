@@ -450,6 +450,8 @@ async def test_session_creation_is_bounded_per_hour(app, engine, demo_settings):
             assert r.status_code == 201, r.text
             assert (await c.post(f"{S}/end", headers={"X-CSRF-Token": r.json()["csrf_token"]})).status_code == 204
     async with client(limited) as c:
+        avail = (await c.get("/api/v1/demo/availability")).json()
+        assert avail["available"] is False and avail["reason"] == "capacity" and avail["retry_after_seconds"] > 0
         r = await acquire(c)
         assert r.status_code == 429 and r.json()["error"]["code"] == "demo_capacity_reached"
         assert int(r.headers["retry-after"]) > 0
@@ -500,5 +502,177 @@ async def test_an_unknown_decision_outcome_is_never_retried(app, engine, monkeyp
             executions = (await conn.execute(text("select count(*) from api_requests where origin = 'approval_execution' and "
                                                   "id in (select execution_request_id from approvals where id = :i)"), {"i": approval_id})).scalar_one()
         assert status == "executed" and executions == 1  # Warden's own record is authoritative; nothing ran twice
+    finally:
+        await v.c.aclose()
+
+
+# ------------------------------------------------------------------ checkpoint 3 verifications
+async def test_only_one_process_can_serve_the_demonstration(app, engine, demo_settings):
+    from app.main import create_app
+    second = create_app(demo_settings, engine)
+    await app.state.demo.claim_single_process()
+    try:
+        with pytest.raises(RuntimeError, match="exactly one backend worker"):
+            await second.state.demo.claim_single_process()
+    finally:
+        await app.state.demo.release_single_process()
+    await second.state.demo.claim_single_process()  # released on shutdown: a restarted process can claim it
+    await second.state.demo.release_single_process()
+
+
+async def test_runner_requests_pass_through_the_middleware_and_gateway_authentication(app, engine, monkeypatch):
+    v = await start(app)
+    try:
+        session = await live(app)
+        gateway = app.state.gateway
+        seen = []
+        original = gateway._authenticate
+
+        async def spy(request, request_id):
+            seen.append((request.url.path, request.headers.get("authorization", "")[:11], str(request_id)))
+            return await original(request, request_id)
+        monkeypatch.setattr(gateway, "_authenticate", spy)
+        r = (await v.step("scout_inventory")).json()
+        call = r["calls"][0]
+        assert seen and seen[0][0] == "/gateway/merchanthub/inventory" and seen[0][1] == "Bearer wda_"
+        assert seen[0][2] == call["request_id"]  # the request ID assigned by RequestContextMiddleware
+        async with engine.connect() as conn:
+            stored = (await conn.execute(text("select credential_id, decision, trace is not null from api_requests where id = :i"),
+                                         {"i": call["request_id"]})).one()
+        scout_credential = next(e["credential_id"] for e in session.credential_ids)
+        assert str(stored[0]) == scout_credential and stored[1] == "ALLOW" and stored[2]
+        app.state.demo.vault[session.id]["tokens"]["scout"] = "wda_" + "x" * 43  # a token the gateway does not know
+        denied = (await v.step("scout_revenue")).json()
+        assert denied["calls"][0]["status"] == 401 and denied["calls"][0]["gateway"] is None  # real authentication applies
+    finally:
+        await v.c.aclose()
+
+
+async def test_a_real_client_disconnect_does_not_duplicate_execution(app, engine, hub, monkeypatch):
+    """A real HTTP server and socket: the visitor's connection closes while the refund step is executing."""
+    import socket
+    import uvicorn
+    v = await start(app)
+    try:
+        await run_until(v, "other_order")
+        session = await live(app)
+        original = app.state.demo.runner._call
+
+        async def slow_refund(method, path, token, body=None, key=None):
+            if path.endswith("/refund"):
+                await asyncio.sleep(0.5)
+            return await original(method, path, token, body, key)
+        monkeypatch.setattr(app.state.demo.runner, "_call", slow_refund)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, fd=None, log_level="warning", lifespan="off"))
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.02)
+        try:
+            cookie = v.c.cookies.get("warden_demo")
+            raw = (f"POST /api/v1/demo/steps/refund_small HTTP/1.1\r\nHost: localhost\r\nOrigin: {ORIGIN}\r\n"
+                   f"Cookie: warden_demo={cookie}\r\nX-CSRF-Token: {v.csrf}\r\nContent-Length: 0\r\n\r\n").encode()
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(raw)
+            await writer.drain()
+            await asyncio.sleep(0.25)  # the task is created and the refund call is in flight
+            writer.close()  # the visitor's connection drops mid-step, before any response
+            await writer.wait_closed()
+            for _ in range(100):  # reconnect and read the recorded progress
+                state = next(s["state"] for s in (await v.session())["steps"] if s["id"] == "refund_small")
+                if state not in ("ready", "running"):
+                    break
+                await asyncio.sleep(0.1)
+            assert state == "done"
+            again = await v.step("refund_small")
+            assert again.json()["replayed"] is True
+        finally:
+            server.should_exit = True
+            await task
+        assert await count(engine, "select count(*) from api_requests where delegation_id = :d and operation_id = 'orders.refund'",
+                           d=session.delegation_id) == 1
+        assert len(await hub.sql("select 1 from refunds where order_id = :o", o=session.fixtures["orders"]["own"])) == 1
+    finally:
+        await v.c.aclose()
+
+
+@pytest.mark.parametrize("how", ["ended", "expired"])
+async def test_consecutive_sessions_consent_expiry_and_suspension(app, engine, hub, how):
+    first = await start(app)
+    try:
+        await run_until(first, "own_order")
+        old = await live(app)
+        old_view = await first.session()
+        old_consent = old_view["consent_path"].rsplit("/", 1)[1]
+        if how == "ended":
+            assert (await first.post(f"{S}/end")).status_code == 204
+        else:
+            async with engine.begin() as conn:
+                await conn.execute(text("update demo_sessions set expires_at = now() - interval '1 second' where id = :i"), {"i": old.id})
+    finally:
+        await first.c.aclose()
+    second = await start(app)  # an expired session is found stale and cleaned up at this acquisition
+    try:
+        stored = await row(engine, old.id)
+        assert stored.status == "ended" and stored.hub_cleanup_done
+        assert [x[0] for x in await hub.sql("select status from customers where id = :c", c=old.fixtures["customers"]["own"])] == ["suspended"]
+        login, _ = await customer_login(app, old_consent, old_view["customer"]["username"], old_view["customer"]["password"])
+        assert login.status_code == 401  # the previous session's fictional customer can no longer sign in
+        results = await run_until(second, "own_order")  # the next visitor's own consent works end to end
+        new = await live(app)
+        assert new.fixtures["customers"]["own"] != old.fixtures["customers"]["own"]
+        assert gateway_calls(results["own_order"])[0]["status"] == 200
+    finally:
+        await second.c.aclose()
+
+
+async def test_consent_by_another_customer_account_is_revoked_and_never_used(app, engine, hub):
+    """Found in the checkpoint 3 rehearsal: consent approved while signed in as a different (seeded) customer."""
+    v = await start(app)
+    try:
+        await run_until(v, "request_delegation")
+        view = await v.session()
+        consent_id = view["consent_path"].rsplit("/", 1)[1]
+        login, customer = await customer_login(app, consent_id, "customer_001", hub.passwords["customer_001"])
+        assert login.status_code == 200
+        assert (await customer_approve(customer, consent_id)).status_code == 200
+        r = await v.step("complete_delegation")
+        assert r.status_code == 200 and r.json()["state"] == "failed" and "different customer" in r.json()["note"]
+        session = await live(app)
+        assert session.delegation_id is None and "delegated" not in app.state.demo.vault[session.id]
+        async with engine.connect() as conn:
+            d = (await conn.execute(text("select status from delegations where consent_session_id = :c"), {"c": consent_id})).one()
+            audited = (await conn.execute(text("select count(*) from audit_events where event_type = 'demo.operator_action' "
+                                               "and metadata->>'action' = 'foreign_delegation_revoked' "
+                                               "and metadata->>'demo_session_id' = :s"), {"s": str(session.id)})).scalar_one()
+        assert d.status == "revoked" and audited == 1
+        assert (await v.step("own_order")).status_code == 409
+    finally:
+        await v.c.aclose()
+
+
+async def test_cleanup_revokes_delegations_started_by_the_session_whoever_approved_them(app, engine, hub):
+    """Even if the runner never saw the exchange (for example a crash), session end revokes that authority."""
+    v = await start(app)
+    try:
+        await run_until(v, "request_delegation")
+        session = await live(app)
+        tokens = app.state.demo.vault[session.id]["tokens"]
+        consent_id = (await v.session())["consent_path"].rsplit("/", 1)[1]
+        _, customer = await customer_login(app, consent_id, "customer_001", hub.passwords["customer_001"])
+        assert (await customer_approve(customer, consent_id)).status_code == 200
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as agent:  # outside the runner
+            from tests.integration.gateway_support import bearer
+            code = (await agent.get(f"/api/v1/agent/delegation-requests/{consent_id}", headers=bearer(tokens["assistant"]))).json()
+            ex = await agent.post(f"/api/v1/agent/delegation-requests/{consent_id}/exchange", headers=bearer(tokens["assistant"]),
+                                  json={"code": code["authorization_code"]})
+            assert ex.status_code == 201
+            assert (await v.post(f"{S}/end")).status_code == 204
+            assert (await agent.get("/gateway/merchanthub/products", headers=bearer(ex.json()["token"]))).status_code == 401
+        async with engine.connect() as conn:
+            status = (await conn.execute(text("select status from delegations where id = :i"), {"i": ex.json()["delegation_id"]})).scalar_one()
+        assert status == "revoked"
     finally:
         await v.c.aclose()

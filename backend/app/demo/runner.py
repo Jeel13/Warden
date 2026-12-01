@@ -350,10 +350,38 @@ class ScenarioRunner:
         body = exchanged["raw"] or {}
         if exchanged["status"] != 201 or not body.get("token"):
             return await self._finish(sid, "complete_delegation", record, "failed")
-        self._vault(sid)["delegated"] = body["token"]  # memory only
         delegation_id = uuid.UUID(body["delegation_id"])
+        if not await self._owned_by_session_customer(sid, row, delegation_id):
+            # Consent came from another customer account (not this session's fictional customer): that authority is
+            # not part of this demonstration. Revoke it at once; the token is discarded without ever being used.
+            await self._revoke_foreign_delegation(sid, delegation_id, rid)
+            return await self._finish(sid, "complete_delegation", record, "failed",
+                                      note="The consent was approved by a different customer account than this session's "
+                                           "fictional customer. Warden revoked that delegation. End the session to start again.")
+        self._vault(sid)["delegated"] = body["token"]  # memory only
         return await self._finish(sid, "complete_delegation", record, "done", delegation_id=delegation_id,
                                   output={"delegation_id": str(delegation_id)})
+
+    async def _owned_by_session_customer(self, sid, row: DemoSession, delegation_id: uuid.UUID) -> bool:
+        """The delegation must be the session's own fictional customer's (`<prefix>_c1`), in the demo organization."""
+        from app.delegation.models import Delegation, ExternalUser
+        async with self._factory() as session:
+            subject = await session.scalar(select(ExternalUser.subject).join(
+                Delegation, Delegation.external_user_id == ExternalUser.id).where(
+                Delegation.id == delegation_id, Delegation.organization_id == row.organization_id,
+                ExternalUser.organization_id == row.organization_id))
+        return subject == f"{row.fixture_prefix}_c1"
+
+    async def _revoke_foreign_delegation(self, sid, delegation_id: uuid.UUID, rid: uuid.UUID) -> None:
+        async with self._factory() as session, session.begin():
+            operator = await self._demo._operator(session)
+            ctx = AuditContext("admin", operator.administrator_id, rid)
+            try:
+                await delegation_service.revoke_delegation(session, operator.organization_id, delegation_id, by="admin", ctx=ctx)
+            except ApiError as exc:
+                if exc.code != "invalid_transition":
+                    raise
+            await self._demo._operator_audit(session, operator, ctx, sid, "foreign_delegation_revoked", str(delegation_id))
 
     async def _step_own_order(self, sid, row, record, rid):
         own = row.fixtures["orders"]["own"]

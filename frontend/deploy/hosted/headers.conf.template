@@ -1,0 +1,10 @@
+# Security headers for the public server. Included wherever a location adds its own headers (nginx does not merge
+# add_header across levels). HSTS without includeSubDomains or preload: the domain owner decides those separately.
+add_header Strict-Transport-Security "max-age=${HSTS_MAX_AGE}" always;
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "DENY" always;
+add_header Referrer-Policy "no-referrer" always;
+add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+add_header Cross-Origin-Opener-Policy "same-origin" always;
+add_header Cross-Origin-Resource-Policy "same-origin" always;

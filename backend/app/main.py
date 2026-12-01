@@ -50,6 +50,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         if settings.demo_enabled:
+            await app_.state.demo.claim_single_process()  # raises (and the worker exits) if another process holds it
             try:  # a crashed session must not keep the exclusive slot: its in-memory credentials are gone
                 await app_.state.demo.recover()
             except Exception:
@@ -57,6 +58,7 @@ def create_app(
         yield
         if settings.demo_enabled:
             await app_.state.demo.runner.aclose()
+            await app_.state.demo.release_single_process()
         await upstream.aclose()
         if owns_engine:
             await engine.dispose()

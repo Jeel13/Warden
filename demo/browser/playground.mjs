@@ -7,8 +7,11 @@
 import { chromium } from "playwright-core";
 import { mkdirSync, readFileSync } from "node:fs";
 
-const UI = process.env.UI_URL ?? "https://127.0.0.1:29443";
-if (UI !== "https://127.0.0.1:29443") throw new Error("refusing: the playground walkthrough runs only against warden-playground");
+// Targets: warden-playground (default), or a hosted deployment named explicitly with HOSTED_DOMAIN. For the local
+// rehearsal, RESOLVE=127.0.0.1:18443 maps that domain to the rehearsal's loopback port inside Chrome only.
+const HOSTED = process.env.HOSTED_DOMAIN;
+const UI = HOSTED ? `https://${HOSTED}` : "https://127.0.0.1:29443";
+if (HOSTED && !/^([a-z0-9-]+\.)+[a-z]{2,63}$/.test(HOSTED)) throw new Error("HOSTED_DOMAIN must be a domain name");
 const CODE = process.env.ACCESS_CODE ?? readFileSync(process.env.ACCESS_CODE_FILE ?? "/tmp/warden-playground-code", "utf8").trim();
 const SHOTS = process.env.SHOTS ?? "/tmp/warden-playground-shots";
 mkdirSync(SHOTS, { recursive: true });
@@ -25,9 +28,12 @@ async function step(name, fn) {
   }
 }
 
-const browser = await chromium.launch({ channel: "chrome", headless: true });
-const judge = await browser.newContext({ viewport: { width: 1440, height: 1000 }, ignoreHTTPSErrors: true });
-const other = await browser.newContext({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: true });
+const args = process.env.RESOLVE ? [`--host-resolver-rules=MAP ${HOSTED}:443 ${process.env.RESOLVE}`] : [];
+const browser = await chromium.launch({ channel: "chrome", headless: true, args });
+// The local playground and the rehearsal use certificates Chrome does not trust; a real deployment must verify.
+const insecure = !HOSTED || !!process.env.RESOLVE;
+const judge = await browser.newContext({ viewport: { width: 1440, height: 1000 }, ignoreHTTPSErrors: insecure });
+const other = await browser.newContext({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: insecure });
 const page = await judge.newPage();
 const consoleProblems = [];
 for (const p of [page]) {

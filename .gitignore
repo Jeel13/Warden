@@ -10,3 +10,9 @@ dist/
 *.log
 .DS_Store
 .kiro/settings/
+# Hosted demonstration (Specification 10): generated secrets, backups, state and the rehearsal CA. Never committed.
+deploy/hosted/hosted.env
+deploy/hosted/rehearsal.env
+deploy/hosted/backups/
+deploy/hosted/state/
+deploy/hosted/rehearsal-ca.pem

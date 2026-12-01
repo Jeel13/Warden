@@ -1,0 +1,119 @@
+# Hosted judge demonstration (Specification 10). Use ONLY through deploy/hosted/hosted.sh, which pins
+#   docker compose -p warden-hosted --env-file deploy/hosted/hosted.env -f docker-compose.yml -f docker-compose.hosted.yml
+# Public: nginx on 80 and 443 only. Owner: nginx 8443 published on the host's loopback (SSH tunnel). PostgreSQL,
+# MerchantHub and the backend are on an internal network with no published ports and no outbound access.
+# Exactly one backend process (uvicorn --workers 1, enforced at startup by an advisory lock).
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "5"}
+x-hosted-env: &hosted-env
+  DEMO_ENABLED: "true"
+  DEMO_SESSION_SECONDS: ${DEMO_SESSION_SECONDS:-1800}
+  DEMO_IDLE_SECONDS: ${DEMO_IDLE_SECONDS:-600}
+  DEMO_MAX_SESSIONS_PER_HOUR: ${DEMO_MAX_SESSIONS_PER_HOUR:-12}
+  DEMO_MAX_SESSIONS_PER_DAY: ${DEMO_MAX_SESSIONS_PER_DAY:-100}
+  WEB_CONCURRENCY: "1"
+services:
+  db:
+    restart: unless-stopped
+    mem_limit: 768m
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+  backend:
+    environment: *hosted-env
+    command: ["uvicorn", "--factory", "app.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1",
+              "--no-access-log", "--timeout-graceful-shutdown", "20"]
+    ports: !reset []
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db: {condition: service_healthy}
+      merchant-hub: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+  merchant-hub:
+    restart: unless-stopped
+    mem_limit: 384m
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+  frontend:
+    profiles: [dev-only]          # the Vite dev server is never part of the hosted project
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.web
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN in hosted.env}
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:-15552000}
+      NGINX_ENVSUBST_TEMPLATE_DIR: /etc/nginx/warden-templates
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx/warden
+    volumes:
+      - ./frontend/deploy/hosted/nginx.hosted.conf.template:/etc/nginx/warden-templates/nginx.hosted.conf.template:ro
+      - ./frontend/deploy/hosted/headers.conf.template:/etc/nginx/warden-templates/headers.conf.template:ro
+      - ./frontend/deploy/hosted/headers-owner.conf:/etc/nginx/warden/headers-owner.conf:ro
+      - ./frontend/deploy/hosted/html.conf:/etc/nginx/warden/html.conf:ro
+      - ./frontend/deploy/hosted/proxy.conf:/etc/nginx/warden/proxy.conf:ro
+      - ./frontend/deploy/hosted/include.conf:/etc/nginx/conf.d/warden.conf:ro
+      - letsencrypt:/etc/letsencrypt:ro
+      - certbot-webroot:/var/www/certbot:ro
+      - owner-tls:/etc/nginx/owner-tls:ro
+    ports:
+      - "${PUBLIC_BIND:-0.0.0.0}:${HTTP_PORT:-80}:80"
+      - "${PUBLIC_BIND:-0.0.0.0}:${HTTPS_PORT:-443}:443"
+      - "127.0.0.1:${OWNER_PORT:-8443}:8443"      # owner only: host loopback, reached through the SSH tunnel
+    depends_on:
+      backend: {condition: service_healthy}
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    networks: [private, edge]
+  # ---- on-demand tools (profile: tools) ----
+  backend-tools:
+    environment: *hosted-env
+  admin-provision:
+    environment: *hosted-env
+  owner-tls-provision:            # self-signed certificate for the owner listener (127.0.0.1); no network
+    profiles: [tools]
+    build: ./backend
+    command: ["python", "/deploy/make_cert.py", "/tls"]
+    user: "0"
+    volumes:
+      - owner-tls:/tls
+      - ./frontend/deploy:/deploy:ro
+    network_mode: none
+  cert-placeholder:               # a temporary certificate so nginx can start before Let's Encrypt issues one
+    profiles: [tools]
+    build: ./backend
+    user: "0"
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - ./deploy/hosted:/hosted:ro
+    network_mode: none
+  certbot:
+    profiles: [tools]
+    image: certbot/certbot:v3.1.0
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    networks: [edge]
+    logging: *logging
+volumes:
+  letsencrypt:
+  certbot-webroot:
+  owner-tls:
+networks:
+  private:
+    internal: true                # no outbound access for the database, MerchantHub or the backend
+  edge: {}

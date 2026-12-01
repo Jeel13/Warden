@@ -47,4 +47,4 @@ export interface DemoDelegation {
   tasks: { id: string; status: string; budget_cents: number | null; budget_used_cents: number; max_amount_cents: number | null;
            budget: Budget }[];
 }
-export interface Availability { available: boolean; retry_after_seconds: number | null }
+export interface Availability { available: boolean; retry_after_seconds: number | null; reason: "busy" | "capacity" | null }

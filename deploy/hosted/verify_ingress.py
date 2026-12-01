@@ -393,6 +393,8 @@ def sessions(ing: Ingress, code: str) -> None:
         s, detail, _ = v.call("GET", f"/api/v1/demo/requests/{listed[0]['id']}")
         check("the session-scoped inspector works", s == 200 and detail["trace"] is not None)
         old_creds, old_consent = _creds(view), view["consent_path"].rsplit("/", 1)[1]
+        old_requests = [x["id"] for x in listed]
+        old_approvals = [x["approval_id"] for x in view["steps"] if x.get("approval_id")]
     finally:
         s, _, _ = v.call("POST", "/api/v1/demo/session/end")
         check("ending the session", s == 204)
@@ -409,6 +411,14 @@ def sessions(ing: Ingress, code: str) -> None:
         second.csrf = view["csrf_token"]
         try:
             check("it has new fixtures", view["customer"]["username"] != old_creds["username"])
+            denied = [second.call("GET", f"/api/v1/demo/requests/{i}")[0] for i in old_requests[:5]]
+            denied += [second.call("GET", f"/api/v1/demo/approvals/{i}")[0] for i in old_approvals]
+            denied += [second.call("POST", f"/api/v1/demo/approvals/{i}/approve")[0] for i in old_approvals]
+            listed_now = second.call("GET", "/api/v1/demo/requests")[1]
+            audit_now = json.dumps(second.call("GET", "/api/v1/demo/audit")[1])
+            check("the previous session's requests and approvals are refused by ID in the next session",
+                  denied and all(x == 404 for x in denied) and listed_now == [] and not any(i in audit_now for i in old_requests + old_approvals),
+                  str(denied))
             drive(ing, second, "own_order")
             check("the next visitor's consent and owned-order access work", True)
         finally:

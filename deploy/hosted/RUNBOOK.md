@@ -52,6 +52,8 @@ chmod 600 KEY
 ssh -i KEY ubuntu@STATIC_IP
 # on the server:
 git clone https://github.com/<you>/<repo>.git warden && cd warden    # [YOU] your repository URL (or a deploy key)
+git checkout --detach RELEASE_TAG                                       # [YOU] the tag you pushed, e.g. v1.0.0
+git status --porcelain                                                  # must print nothing
 sudo sh deploy/hosted/bootstrap.sh YOUR_IP                              # updates, Docker, swap, ufw, SSH keys only
 exit                                                                    # log in again for the docker group
 ssh -i KEY ubuntu@STATIC_IP
@@ -75,20 +77,43 @@ sudo deploy/hosted/hosted.sh install-timers    # renewal twice daily, database b
 If `cert-init` fails, the placeholder certificate is restored and nothing else changes. Check `dig`, the firewall
 (port 80), and retry. Let's Encrypt allows 5 failed validations per hour per domain.
 
-## 8. Verify (from your laptop) [YOU: run when no judge is using it]
-```sh
-cd warden   # your local checkout
-python3 deploy/hosted/verify_ingress.py --domain DOMAIN \
-  --expect-closed STATIC_IP:8443 --expect-closed STATIC_IP:5432 --expect-closed STATIC_IP:8000 --expect-closed STATIC_IP:9000
-umask 077; printf '%s\n' 'THE-ACCESS-CODE' > /tmp/code      # then delete it
-python3 deploy/hosted/verify_ingress.py --domain DOMAIN --access-code-file /tmp/code   # sessions: about 1 minute
-cd demo/browser && npm ci && HOSTED_DOMAIN=DOMAIN ACCESS_CODE_FILE=/tmp/code node playground.mjs   # real Chrome
-rm /tmp/code
-```
-On the server: `deploy/hosted/hosted.sh secret-scan` must print `secret scan: clean`.
-Optional: https://www.ssllabs.com/ssltest/ for `DOMAIN`.
+## 8. Post-deployment verification [YOU: run when no judge is using it]
+**Containment rule:** if any check marked **critical** fails, run `deploy/hosted/hosted.sh close-public` on the server
+at once. That stops nginx, so nothing answers on 80, 443 or the owner port. Fix the problem, then run `open-public` and
+repeat the checks. Don't hand out the access code until every check passes.
 
-The session checks create about four demonstration sessions. The hourly limit is 12.
+On your laptop, in your local checkout of the same tag:
+```sh
+dig +short DOMAIN A                                                    # critical: prints STATIC_IP only
+python3 deploy/hosted/verify_ingress.py --domain DOMAIN \
+  --expect-closed STATIC_IP:8443 --expect-closed STATIC_IP:5432 --expect-closed STATIC_IP:8000 \
+  --expect-closed STATIC_IP:9000 --expect-closed STATIC_IP:8081       # critical: trusted TLS (system trust store),
+                                                                       # host/SNI, allowlist, smuggling, headers, ports
+umask 077; printf '%s\n' 'THE-ACCESS-CODE' > /tmp/code
+python3 deploy/hosted/verify_ingress.py --domain DOMAIN --access-code-file /tmp/code
+#   critical: concurrent acquisition, cookie flags, CSRF and Origin, all 12 steps with the real consent, a real client
+#   disconnect mid-step (executed once), cleanup and customer suspension, refusal of the previous session's IDs, a fresh
+#   second session, the access-code rate limit. About 1 to 2 minutes; creates about four sessions (hourly limit 12).
+(cd demo/browser && npm ci && HOSTED_DOMAIN=DOMAIN ACCESS_CODE_FILE=/tmp/code node playground.mjs)   # real Chrome, trusted TLS
+rm /tmp/code
+nc -vz -w 5 STATIC_IP 22      # open only from YOUR_IP; from any other network it must time out (try a phone hotspot)
+```
+On the server (`ssh -i KEY ubuntu@STATIC_IP`, `cd warden`):
+```sh
+deploy/hosted/hosted.sh secret-scan                    # critical: prints "secret scan: clean"
+sudo ss -ltnp | grep -E ':(80|443|8443|22)\b'          # 0.0.0.0:80, 0.0.0.0:443, 127.0.0.1:8443 and sshd only
+docker stats --no-stream                               # resource use on the VM (about 250 MiB in total when idle)
+free -m && df -h /                                     # memory and disk headroom
+deploy/hosted/hosted.sh restart backend                # restart recovery: ready again within about 20 s
+deploy/hosted/hosted.sh status                         # the restarted session shows "interrupted"; the slot is free
+deploy/hosted/hosted.sh cert-renew --dry-run          # renewal works end to end (against staging, nothing saved)
+systemctl list-timers 'warden-hosted-*'                # renewal twice daily and backup daily are scheduled
+deploy/hosted/hosted.sh backup && ls -l deploy/hosted/backups/warden-hosted/   # a backup now, two dumps, mode 600
+```
+Owner access (section 9): through the tunnel, sign in at `https://127.0.0.1:8443/` and open a request in the
+inspector. Then try `https://DOMAIN/api/v1/auth/login` in a browser: it must be a 404.
+
+Optional: https://www.ssllabs.com/ssltest/ for `DOMAIN` (expect A or better).
 
 **Public playground URL:** `https://DOMAIN/playground` (and `https://DOMAIN/` redirects there).
 
@@ -109,6 +134,8 @@ forwarding header on ports 80 and 443 can reach it.
 | End the live session (cleanup included) | `deploy/hosted/hosted.sh force-end` |
 | Rotate the access code | `deploy/hosted/hosted.sh set-code` |
 | Logs | `deploy/hosted/hosted.sh logs` or `... logs web` (rotated 10 MB × 5 per container) |
+| Restart | `deploy/hosted/hosted.sh restart` or `... restart backend` (ends a live session) |
+| Take the site offline at once | `deploy/hosted/hosted.sh close-public` (and `open-public` to restore) |
 | Backup now | `deploy/hosted/hosted.sh backup` (both databases; newest 7 kept in `deploy/hosted/backups/warden-hosted/`) |
 | Restore | `deploy/hosted/hosted.sh restore deploy/hosted/backups/warden-hosted/<time>` (asks for the project name) |
 | Update to a release | `deploy/hosted/hosted.sh update v1.0.1` (backup, checkout, build, migrate, restart; refuses local changes) |

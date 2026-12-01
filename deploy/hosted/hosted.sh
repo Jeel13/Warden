@@ -8,11 +8,14 @@
 #   up                       build, provision, migrate, seed, demo operator, administrator, start, health
 #   cert-init [--dry-run]    replace the placeholder with a Let's Encrypt certificate (needs DNS; server only);
 #                            --dry-run tests the challenge against Let's Encrypt staging and changes nothing
-#   cert-renew               renew if due and reload nginx (run by the systemd timer)
+#   cert-renew [--dry-run]   renew if due and reload nginx (run by the systemd timer); --dry-run tests it
 #   set-code                 set or rotate the visitor access code (prompted without echo, or from stdin)
 #   status | health          containers, readiness, recent sessions (no secrets)
 #   force-end                end the live demonstration session and run its cleanup
 #   logs [service]           follow logs (rotated: 10 MB x 5 per container)
+#   restart [service]        restart the stack or one service (ends a live demonstration session if the backend restarts)
+#   close-public             containment: stop nginx, so ports 80, 443 and the owner port stop answering
+#   open-public              start nginx again after the problem is fixed
 #   backup                   pg_dump of both databases to deploy/hosted/backups/<UTC time>/ (7 kept)
 #   restore <backup-dir>     restore both databases (asks for the project name first)
 #   update <git-ref>         backup, check out the ref, build, migrate, restart (refuses a dirty work tree)
@@ -154,6 +157,9 @@ case "${1:-}" in
     echo "certificate issued for $domain" ;;
   cert-renew)
     need_env
+    if [ "${2:-}" = "--dry-run" ]; then  # renewal end to end against staging; nothing saved, nginx untouched
+      dc run --rm --no-deps certbot renew --webroot -w /var/www/certbot --dry-run; exit 0
+    fi
     dc run --rm --no-deps certbot renew --webroot -w /var/www/certbot --quiet
     dc exec -T web nginx -s reload ;;
   set-code)
@@ -165,6 +171,12 @@ case "${1:-}" in
     need_env; dc run --rm backend python -m app.cli demo-force-end ;;
   logs)
     need_env; shift; dc logs -f --tail=200 "$@" ;;
+  restart)
+    need_env; shift; dc restart "$@"; health ;;
+  close-public)
+    need_env; dc stop web; echo "public ingress stopped: nothing answers on 80 or 443 (open-public to restore)" ;;
+  open-public)
+    need_env; dc up -d web; health ;;
   backup)
     need_env; backup ;;
   restore)
@@ -229,5 +241,5 @@ UNIT
     confirm "This DELETES every container and volume of \"$PROJECT\" (databases, certificates). Backups in $BACKUPS are kept."
     dc --profile tools down -v --remove-orphans
     echo "removed. Delete the Lightsail instance, static IP, snapshots and DNS record as described in RUNBOOK.md." ;;
-  *) sed -n '2,25p' "$0"; exit 2 ;;
+  *) sed -n '2,27p' "$0"; exit 2 ;;
 esac

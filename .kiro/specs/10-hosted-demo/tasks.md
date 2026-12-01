@@ -34,6 +34,8 @@ Tasks 6 to 8 as built (checkpoint 3):
 - Rehearsal: the same files as project `warden-hosted-rehearsal` (`WARDEN_HOSTED_REHEARSAL=1`), loopback ports 18080/18443/18444, test domain `warden.test` with a local CA. Not rehearsable: Let's Encrypt for a real domain, public DNS, the Lightsail firewall.
 - Fixed during the rehearsal: Host mismatch after a valid SNI returned 404 instead of closing; `/favicon.ico` 404; `/availability` advertised a slot that capacity limits would refuse; a delegation approved by a different customer account was accepted and not cleaned up (now revoked immediately, and cleanup covers every delegation started by the session's bootstrap credential).
 
+- Pre-deployment security review: consent identity binding (`app/demo/consent_guard.py`). A consent request started by a demonstration session's bootstrap credential accepts only that session's fictional customer, checked at customer sign-in, at the decision, and at code pickup and exchange (refusals roll back). It applies only with the demonstration enabled and only to those consent requests. The runner check and cleanup remain as defense in depth. `verify_ingress.py` also checks the previous session's IDs through the ingress; `hosted.sh` gained `restart`, `close-public`, `open-public` and `cert-renew --dry-run`.
+
 Total: 14.5 h at full estimate. Expected about 12 h, because tasks 3 to 5 reuse the guided-demo logic, the inspector builder and the existing services.
 
 ## Fallback if the interactive playground cannot be completed in time

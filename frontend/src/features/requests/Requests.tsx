@@ -154,83 +154,96 @@ export function RequestInspector({ id }: { id: string }) {
           <PageHeader back={{ to: "/requests", label: "Requests" }}
             title={<span className="flex flex-wrap items-center gap-2"><Mono className="text-base text-zinc-50">{d.operation_id ?? `${d.method} (unresolved)`}</Mono><DecisionPill decision={d.decision} /></span>}
             description={<>Request <Mono>{d.id}</Mono> · {dateTime(d.created_at)}</>} />
-          {d.origin === "approval_execution" && (
-            <div className="mb-4"><Notice tone="info">This record is the execution of an approved request, created when an administrator approved it. It is not a new agent submission.</Notice></div>
-          )}
-          <div className="grid gap-6 lg:grid-cols-5">
-            <div className="space-y-6 lg:col-span-3">
-              <Card title="Decision">
-                <KeyValue items={[
-                  ["Decision", <DecisionPill decision={d.decision} />],
-                  ["Reason code", <Mono>{d.reason_code ?? "—"}</Mono>],
-                  ...(d.external_reason_code && d.external_reason_code !== d.reason_code
-                    ? [["Shown to the agent", <><Mono>{d.external_reason_code}</Mono> <span className="text-xs text-zinc-500">(existence is not revealed)</span></>] as [string, ReactNode]] : []),
-                  ["Explanation", d.explanation ?? (d.reason_code === "review_approved" ? "Review was required and an administrator approved this execution; every other check was re-run first."
-                    : d.decision === null ? "Rejected before an authorization decision." : "—")],
-                  ["Error returned", d.error_code ? <Mono>{d.error_code}</Mono> : "—"],
-                ]} />
-              </Card>
-              <Card title="Authorization stages">
-                <Stages detail={d} />
-                {d.trace.available && <p className="mt-3 text-xs text-zinc-500">Stages are recorded only where the pipeline reached them. Unknown means no evidence was recorded; it is never shown as passed.</p>}
-              </Card>
-              <Card title="Policy evidence">
-                {d.evidence.length === 0 ? <p className="text-sm text-zinc-500">No policy rule matched (or evaluation did not run).</p> : (
-                  <Table label="Matched rules" rows={d.evidence} rowKey={(e) => `${e.policy_id}:${e.rule_id}`} columns={[
-                    { header: "Policy", cell: (e) => <Link to={`/policies/${e.policy_id}`} className="text-indigo-300 hover:underline">{e.policy_name ?? shortId(e.policy_id)}</Link> },
-                    { header: "Version", cell: (e) => <span className="tabular-nums">v{e.policy_version}</span> },
-                    { header: "Rule", cell: (e) => <Mono>{e.rule_id}</Mono> },
-                    { header: "Effect", cell: (e) => <Pill tone={e.effect === "allow" ? "good" : e.effect === "deny" ? "bad" : "warn"}>{e.effect}</Pill> },
-                  ]} />
-                )}
-              </Card>
-              <Card title="Related audit events">
-                {d.audit_events.length === 0 ? <p className="text-sm text-zinc-500">None.</p> : (
-                  <ul className="divide-y divide-zinc-800 text-sm">
-                    {d.audit_events.map((e) => (
-                      <li key={e.id} className="flex items-center justify-between gap-2 py-1.5">
-                        <Link to={`/audit/${e.id}`} className="font-mono text-xs text-indigo-300 hover:underline">{e.event_type}</Link>
-                        <span className="text-xs text-zinc-500">{dateTime(e.created_at)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </Card>
-            </div>
-            <div className="space-y-6 lg:col-span-2">
-              <Card title="Identity">
-                <KeyValue items={[
-                  ["Agent", <Link to={`/agents/${d.agent.id}`} className="text-indigo-300 hover:underline">{d.agent.name}</Link>],
-                  ["Agent type", d.agent.agent_type],
-                  ["Credential", <><Mono>{shortId(d.credential.id)}</Mono> <span className="text-xs text-zinc-500">({d.credential.purpose})</span></>],
-                  ["Service", d.service ? <Link to={`/services/${d.service.id}`} className="text-indigo-300 hover:underline">{d.service.name}</Link> : "Not resolved"],
-                  ["Method", <Mono>{d.method}</Mono>],
-                  ["Origin", d.origin === "agent" ? "Agent submission" : "Approval execution"],
-                ]} />
-              </Card>
-              <Card title="Authority">
-                <KeyValue items={[
-                  ["Delegation", d.delegation ? <><Link to={`/delegations/${d.delegation.id}`} className="text-indigo-300 hover:underline">{shortId(d.delegation.id)}</Link> <StatusPill status={d.delegation.status} /></> : "Not applicable"],
-                  ["Customer", d.delegation?.customer_reference ? <Mono>{d.delegation.customer_reference}</Mono> : "—"],
-                  ["Task", d.task ? <><Link to={`/task-grants/${d.task.id}`} className="text-indigo-300 hover:underline">{shortId(d.task.id)}</Link> <StatusPill status={d.task.status} /></> : "Not applicable"],
-                  ["Approval", d.approval ? <><Link to={`/approvals/${d.approval.id}`} className="text-indigo-300 hover:underline">{shortId(d.approval.id)}</Link> <StatusPill status={d.approval.status} /> <span className="text-xs text-zinc-500">{d.approval.role === "original" ? "created by this request" : "executed by this record"}</span></> : "None"],
-                  ["Reservation", d.reservation ? <>{money(d.reservation.amount_cents)} <StatusPill status={d.reservation.status} /></> : "None"],
-                ]} />
-              </Card>
-              <Card title="Execution">
-                <div className="mb-3"><Notice tone={DISPATCH[d.dispatch][0]}>{DISPATCH[d.dispatch][1]}</Notice></div>
-                <KeyValue items={[
-                  ["Execution status", <ExecutionPill status={d.execution_status} upstream={d.upstream_status} />],
-                  ["Upstream status", d.upstream_status ?? "—"],
-                  ["Latency", d.latency_ms != null ? `${d.latency_ms} ms` : "—"],
-                  ["Completed", dateTime(d.completed_at)],
-                ]} />
-              </Card>
-            </div>
-          </div>
+          <InspectorBody d={d} />
         </>
       )}
     </Async>
   );
 }
 
+/** A link in the administrator dashboard; plain text where the viewer has no access to the linked page. */
+function Ref({ linked, to, className, children }: { linked: boolean; to: string; className?: string; children: ReactNode }) {
+  return linked ? <Link to={to} className={className}>{children}</Link> : <span className="text-zinc-200">{children}</span>;
+}
+
+/** The request inspector body. Also used by the hosted playground (`linked={false}`), which has no dashboard pages. */
+export function InspectorBody({ d, linked = true, approverLabel = "an administrator" }: { d: RequestDetail; linked?: boolean; approverLabel?: string }) {
+  return (
+    <>
+      {d.origin === "approval_execution" && (
+        <div className="mb-4"><Notice tone="info">This record is the execution of an approved request, created when {approverLabel} approved it. It is not a new agent submission.</Notice></div>
+      )}
+      <div className="grid gap-6 lg:grid-cols-5">
+        <div className="space-y-6 lg:col-span-3">
+          <Card title="Decision">
+            <KeyValue items={[
+              ["Decision", <DecisionPill decision={d.decision} />],
+              ["Reason code", <Mono>{d.reason_code ?? "—"}</Mono>],
+              ...(d.external_reason_code && d.external_reason_code !== d.reason_code
+                ? [["Shown to the agent", <><Mono>{d.external_reason_code}</Mono> <span className="text-xs text-zinc-500">(existence is not revealed)</span></>] as [string, ReactNode]] : []),
+              ["Explanation", d.explanation ?? (d.reason_code === "review_approved" ? `Review was required and ${approverLabel} approved this execution; every other check was re-run first.`
+                : d.decision === null ? "Rejected before an authorization decision." : "—")],
+              ["Error returned", d.error_code ? <Mono>{d.error_code}</Mono> : "—"],
+            ]} />
+          </Card>
+          <Card title="Authorization stages">
+            <Stages detail={d} />
+            {d.trace.available && <p className="mt-3 text-xs text-zinc-500">Stages are recorded only where the pipeline reached them. Unknown means no evidence was recorded; it is never shown as passed.</p>}
+          </Card>
+          <Card title="Policy evidence">
+            {d.evidence.length === 0 ? <p className="text-sm text-zinc-500">No policy rule matched (or evaluation did not run).</p> : (
+              <Table label="Matched rules" rows={d.evidence} rowKey={(e) => `${e.policy_id}:${e.rule_id}`} columns={[
+                { header: "Policy", cell: (e) => <Ref linked={linked} to={`/policies/${e.policy_id}`} className="text-indigo-300 hover:underline">{e.policy_name ?? shortId(e.policy_id)}</Ref> },
+                { header: "Version", cell: (e) => <span className="tabular-nums">v{e.policy_version}</span> },
+                { header: "Rule", cell: (e) => <Mono>{e.rule_id}</Mono> },
+                { header: "Effect", cell: (e) => <Pill tone={e.effect === "allow" ? "good" : e.effect === "deny" ? "bad" : "warn"}>{e.effect}</Pill> },
+              ]} />
+            )}
+          </Card>
+          <Card title="Related audit events">
+            {d.audit_events.length === 0 ? <p className="text-sm text-zinc-500">None.</p> : (
+              <ul className="divide-y divide-zinc-800 text-sm">
+                {d.audit_events.map((e) => (
+                  <li key={e.id} className="flex items-center justify-between gap-2 py-1.5">
+                    <Ref linked={linked} to={`/audit/${e.id}`} className="font-mono text-xs text-indigo-300 hover:underline">{e.event_type}</Ref>
+                    <span className="text-xs text-zinc-500">{dateTime(e.created_at)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        </div>
+        <div className="space-y-6 lg:col-span-2">
+          <Card title="Identity">
+            <KeyValue items={[
+              ["Agent", <Ref linked={linked} to={`/agents/${d.agent.id}`} className="text-indigo-300 hover:underline">{d.agent.name}</Ref>],
+              ["Agent type", d.agent.agent_type],
+              ["Credential", <><Mono>{shortId(d.credential.id)}</Mono> <span className="text-xs text-zinc-500">({d.credential.purpose})</span></>],
+              ["Service", d.service ? <Ref linked={linked} to={`/services/${d.service.id}`} className="text-indigo-300 hover:underline">{d.service.name}</Ref> : "Not resolved"],
+              ["Method", <Mono>{d.method}</Mono>],
+              ["Origin", d.origin === "agent" ? "Agent submission" : "Approval execution"],
+            ]} />
+          </Card>
+          <Card title="Authority">
+            <KeyValue items={[
+              ["Delegation", d.delegation ? <><Ref linked={linked} to={`/delegations/${d.delegation.id}`} className="text-indigo-300 hover:underline">{shortId(d.delegation.id)}</Ref> <StatusPill status={d.delegation.status} /></> : "Not applicable"],
+              ["Customer", d.delegation?.customer_reference ? <Mono>{d.delegation.customer_reference}</Mono> : "—"],
+              ["Task", d.task ? <><Ref linked={linked} to={`/task-grants/${d.task.id}`} className="text-indigo-300 hover:underline">{shortId(d.task.id)}</Ref> <StatusPill status={d.task.status} /></> : "Not applicable"],
+              ["Approval", d.approval ? <><Ref linked={linked} to={`/approvals/${d.approval.id}`} className="text-indigo-300 hover:underline">{shortId(d.approval.id)}</Ref> <StatusPill status={d.approval.status} /> <span className="text-xs text-zinc-500">{d.approval.role === "original" ? "created by this request" : "executed by this record"}</span></> : "None"],
+              ["Reservation", d.reservation ? <>{money(d.reservation.amount_cents)} <StatusPill status={d.reservation.status} /></> : "None"],
+            ]} />
+          </Card>
+          <Card title="Execution">
+            <div className="mb-3"><Notice tone={DISPATCH[d.dispatch][0]}>{DISPATCH[d.dispatch][1]}</Notice></div>
+            <KeyValue items={[
+              ["Execution status", <ExecutionPill status={d.execution_status} upstream={d.upstream_status} />],
+              ["Upstream status", d.upstream_status ?? "—"],
+              ["Latency", d.latency_ms != null ? `${d.latency_ms} ms` : "—"],
+              ["Completed", dateTime(d.completed_at)],
+            ]} />
+          </Card>
+        </div>
+      </div>
+    </>
+  );
+}

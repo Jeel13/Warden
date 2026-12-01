@@ -51,6 +51,13 @@ MESSAGES = {
     "duplicate_request": "This request was already submitted with the same idempotency key.",
     "idempotency_key_conflict": "The idempotency key was already used for a different request.",
     "approval_invalidated": "The approval is no longer valid for execution.",
+    "demo_busy": "Another demonstration session is in progress. Please try again later.",
+    "demo_session_ended": "This demonstration session has ended.",
+    "demo_unavailable": "The demonstration is not available right now.",
+    "invalid_access_code": "The access code is not valid.",
+    "demo_capacity_reached": "The demonstration has reached its session limit for now. Please try again later.",
+    "demo_step_out_of_order": "This step is not available yet. Complete the previous steps first.",
+    "demo_step_in_progress": "Another step of this session is still running. Please wait.",
 }
 STATUS_CODES = {404: "not_found", 405: "method_not_allowed"}
 # Reason code to HTTP status for ApiError and registry errors.
@@ -68,6 +75,8 @@ CODE_STATUS = {
     "invalid_grant": 400, "entitlement_insufficient": 409, "scope_exceeded": 422, "invalid_scope": 422,
     "idempotency_key_required": 422, "duplicate_request": 409, "idempotency_key_conflict": 409,
     "approval_invalidated": 409,
+    "demo_busy": 409, "demo_session_ended": 401, "demo_unavailable": 503, "invalid_access_code": 401,
+    "demo_capacity_reached": 429, "demo_step_out_of_order": 409, "demo_step_in_progress": 409,
 }
 
 

@@ -50,8 +50,8 @@ export function PageHeader({ title, description, actions, back }: { title: React
   );
 }
 
-export function Mono({ children, className = "" }: { children: ReactNode; className?: string }) {
-  return <span className={`font-mono text-[12px] text-zinc-300 ${className}`}>{children}</span>;
+export function Mono({ children, className = "", ...rest }: { children: ReactNode; className?: string; "data-testid"?: string }) {
+  return <span className={`font-mono text-[12px] text-zinc-300 ${className}`} {...rest}>{children}</span>;
 }
 
 export function KeyValue({ items }: { items: [ReactNode, ReactNode][] }) {

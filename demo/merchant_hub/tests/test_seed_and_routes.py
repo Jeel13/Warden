@@ -10,6 +10,8 @@ APPROVED_ROUTES = {
     ("GET", "/customers/{customer_id}"), ("GET", "/reports/revenue"),
     ("GET", "/internal/context/orders/{order_id}"), ("GET", "/internal/context/customers/{customer_id}"),
     ("GET", "/internal/context/customers/{customer_id}/entitlements"), ("POST", "/internal/identity/assertions"),
+    # Specification 10: per-session demonstration fixtures (service credential, never via the gateway).
+    ("POST", "/internal/demo-fixtures/{prefix}"), ("POST", "/internal/demo-fixtures/{prefix}/suspend"),
 }
 
 

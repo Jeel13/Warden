@@ -75,6 +75,8 @@ def session_factory(engine: AsyncEngine) -> async_sessionmaker:
 
 # Columns added after the first schema version. `init-schema` adds them to existing tables if missing.
 _ADDED_COLUMNS = [
+    # Specification 10: order IDs for per-session demonstration fixtures, far above the seeded orders.
+    "CREATE SEQUENCE IF NOT EXISTS demo_order_seq START WITH 500000 MAXVALUE 999999999",
     "ALTER TABLE customers ADD COLUMN IF NOT EXISTS password_hash text",
     "ALTER TABLE customers ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active' "
     "CONSTRAINT ck_customers_status CHECK (status in ('active','suspended'))",

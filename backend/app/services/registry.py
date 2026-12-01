@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.urls import InvalidOrigin, normalize_origin
 from app.services.models import Endpoint, Service
-from app.services.paths import parse_template, route_signature, templates_overlap
+from app.services.paths import Literal as LiteralSegment, parse_template, route_signature, templates_overlap
 from app.services.schemas import (
     EndpointCreate, EndpointUpdate, ServiceCreate, ServiceUpdate, validate_context_against_template,
 )
@@ -100,6 +100,21 @@ class RegistryService:
         return service
 
     # ---- endpoints ----
+    @staticmethod
+    def _check_destination(segments, resource_context) -> None:
+        """Protected upstream routes are never reachable through the gateway (Specification 10).
+
+        The first path segment must be a literal other than `internal`: a leading parameter could render to
+        `/internal/...` at request time. Trusted context lookups must stay under `/internal/context/`, the only
+        internal routes Warden itself calls, and are never registered as endpoints."""
+        first = segments[0] if segments else None
+        if not isinstance(first, LiteralSegment) or first.text.lower() == "internal":
+            raise RegistryError("invalid_destination")
+        if resource_context is not None:
+            context_path = resource_context.context_path if hasattr(resource_context, "context_path") else resource_context.get("context_path")
+            if not isinstance(context_path, str) or not context_path.startswith("/internal/context/"):
+                raise RegistryError("invalid_destination")
+
     async def create_endpoint(self, service_id: uuid.UUID, data: EndpointCreate) -> Endpoint:
         # Lock the service row so concurrent registrations on one service are serialized.
         service = await self._session.scalar(
@@ -108,6 +123,7 @@ class RegistryService:
         if service is None:
             raise RegistryError("not_found")
         segments = parse_template(data.path_template)
+        self._check_destination(segments, data.resource_context)
         signature = route_signature(data.method.value, segments)
         existing = (await self._session.scalars(
             select(Endpoint).where(Endpoint.service_id == service.id, Endpoint.organization_id == self._org)
@@ -161,6 +177,7 @@ class RegistryService:
                 validate_context_against_template(data.resource_context, endpoint.path_template)
             except ValueError:
                 raise RegistryError("validation_error") from None
+            self._check_destination(parse_template(endpoint.path_template), data.resource_context)
             endpoint.resource_context = data.resource_context.model_dump() if data.resource_context else None
         if "request_schema" in fields:
             endpoint.request_schema = data.request_schema.to_stored() if data.request_schema else None

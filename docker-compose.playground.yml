@@ -1,0 +1,21 @@
+# Local, isolated project for the hosted judge demonstration's browser playground (Specification 10, checkpoint 2).
+# Use ONLY through demo/playground.sh, which pins
+#   docker compose -p warden-playground -f docker-compose.yml -f docker-compose.demo.yml -f docker-compose.playground.yml
+# It has its own volumes (database, MerchantHub data, TLS certificate), serves the production-built frontend over
+# TLS on loopback port 29443, and enables the demonstration. The backend is not published: the playground's
+# scripted agents call the gateway inside the backend process. Not a public deployment.
+x-playground-env: &playground-env
+  DEMO_ENABLED: "true"
+  ADMIN_ALLOWED_ORIGINS: https://127.0.0.1:29443
+  CONSENT_URL_BASE: https://127.0.0.1:29443/consent/
+services:
+  backend:
+    environment: *playground-env
+    ports: !reset []
+  backend-tools:
+    environment: *playground-env
+  admin-provision:
+    environment: *playground-env
+  web:
+    ports: !override
+      - "127.0.0.1:29443:443"

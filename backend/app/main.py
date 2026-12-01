@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -14,6 +15,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.delegation import models as _delegation_models  # noqa: F401  (registers tables referenced by foreign keys)
 from app.gateway import models as _gateway_models  # noqa: F401
 from app.approvals import models as _approval_models  # noqa: F401
+from app.demo import models as _demo_models  # noqa: F401
 from app.gateway.pipeline import GatewayPipeline
 from app.gateway.router import router as gateway_router
 from app.gateway.upstream import UpstreamClient
@@ -46,8 +48,15 @@ def create_app(
     upstream = UpstreamClient(transport=upstream_transport)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
+        if settings.demo_enabled:
+            try:  # a crashed session must not keep the exclusive slot: its in-memory credentials are gone
+                await app_.state.demo.recover()
+            except Exception:
+                logging.getLogger("warden.demo").warning("demo.recovery_failed", extra={"event": "demo.recovery_failed"})
         yield
+        if settings.demo_enabled:
+            await app_.state.demo.runner.aclose()
         await upstream.aclose()
         if owns_engine:
             await engine.dispose()
@@ -72,6 +81,11 @@ def create_app(
     app.state.gateway = GatewayPipeline(
         settings=settings, session_factory=app.state.session_factory, upstream=upstream, identity=app.state.identity)
 
+    if settings.demo_enabled:
+        from app.demo.router import router as demo_router
+        from app.demo.sessions import DemoService
+        app.state.demo = DemoService(app)
+        app.include_router(demo_router)
     install_error_handlers(app)
     app.include_router(health_router)
     app.include_router(auth_router)

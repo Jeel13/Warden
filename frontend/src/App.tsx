@@ -7,6 +7,7 @@ import { SessionProvider, useSessionState } from "./lib/session";
 import { LoginPage } from "./pages/LoginPage";
 import { ConsentPage } from "./pages/ConsentPage";
 import { CustomerPage } from "./pages/CustomerPage";
+import { Playground } from "./features/playground/Playground";
 import { Overview } from "./features/overview/Overview";
 import { RequestList, RequestInspector } from "./features/requests/Requests";
 import { AuditList, AuditDetail } from "./features/audit/Audit";
@@ -71,6 +72,7 @@ export function Root() {
   const consent = match("/consent/:id", path);
   if (consent && /^[0-9a-f-]{36}$/.test(consent.id)) return <ConsentPage consentId={consent.id} />;
   if (path === "/customer") return <CustomerPage />;
+  if (path === "/playground") return <Playground />; // the hosted demonstration: visitor session only, never the admin shell
   return (
     <SessionProvider>
       <Admin />

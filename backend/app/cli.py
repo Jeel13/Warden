@@ -10,7 +10,7 @@ import argparse
 import asyncio
 import sys
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.config import ConfigurationError, load_settings
 from app.core.provisioning import load_admin_settings, provision
@@ -67,6 +67,89 @@ async def _provision_admin(update_password: bool) -> int:
     return result.exit_code
 
 
+# ---------------------------------------------------------------- hosted judge demonstration (Specification 10)
+async def _demo_init() -> int:
+    """Create the internal demo-operator administrator: disabled, with an unusable password. It can never sign in."""
+    from app.demo.sessions import OPERATOR_USERNAME
+    from app.identity.models import Administrator
+    settings = load_settings()
+    engine = create_engine(settings)
+    try:
+        async with create_session_factory(engine)() as session, session.begin():
+            org = await session.scalar(select(Organization.id).where(Organization.slug == DEMO_ORG_SLUG))
+            if org is None:
+                print("run seed first", file=sys.stderr)
+                return 1
+            existing = await session.scalar(select(Administrator).where(Administrator.username == OPERATOR_USERNAME))
+            if existing is None:
+                session.add(Administrator(organization_id=org, username=OPERATOR_USERNAME, password_hash="!no-login", enabled=False))
+                print("demo-operator: created (disabled, no usable password)")
+            else:
+                if existing.enabled or existing.password_hash != "!no-login" or existing.organization_id != org:
+                    existing.enabled, existing.password_hash, existing.organization_id = False, "!no-login", org
+                    print("demo-operator: corrected to disabled, no usable password")
+                else:
+                    print("demo-operator: present (disabled, no usable password)")
+    finally:
+        await engine.dispose()
+    return 0
+
+
+async def _demo_set_code() -> int:
+    import getpass
+    from sqlalchemy import update
+    from app.demo.accesscode import hash_code
+    from app.demo.models import DemoControl
+    code = getpass.getpass("New access code: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+    try:
+        hashed = hash_code(code)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    settings = load_settings()
+    engine = create_engine(settings)
+    try:
+        async with create_session_factory(engine)() as session, session.begin():
+            await session.execute(update(DemoControl).where(DemoControl.id == 1).values(access_code_hash=hashed, updated_at=func.now()))
+    finally:
+        await engine.dispose()
+    print("access code updated (stored as a scrypt hash; the code itself is not stored or printed)")
+    return 0
+
+
+async def _demo_status() -> int:
+    from app.demo.models import DemoSession
+    settings = load_settings()
+    engine = create_engine(settings)
+    try:
+        async with create_session_factory(engine)() as session:
+            rows = (await session.execute(select(DemoSession.id, DemoSession.status, DemoSession.created_at, DemoSession.expires_at,
+                                                 DemoSession.last_seen_at, DemoSession.end_reason, DemoSession.warden_cleanup_done,
+                                                 DemoSession.hub_cleanup_done).order_by(DemoSession.created_at.desc()).limit(10))).all()
+    finally:
+        await engine.dispose()
+    for r in rows:
+        print(f"{str(r.id)[:8]} {r.status:12} created {r.created_at:%Y-%m-%d %H:%M:%S} expires {r.expires_at:%H:%M:%S} "
+              f"seen {r.last_seen_at:%H:%M:%S} reason {r.end_reason or '-'} cleanup warden={r.warden_cleanup_done} hub={r.hub_cleanup_done}")
+    if not rows:
+        print("no demonstration sessions")
+    return 0
+
+
+async def _demo_force_end() -> int:
+    """Ends the live session from a separate process. The running backend refuses it on its next request."""
+    from app.main import create_app
+    settings = load_settings().model_copy(update={"demo_enabled": True})
+    app = create_app(settings)
+    try:
+        ended = await app.state.demo.force_end(None)
+    finally:
+        await app.state.upstream.aclose()
+        await app.state.engine.dispose()
+    print(f"ended session {str(ended)[:8]}" if ended else "no live session; pending cleanups swept")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -75,10 +158,17 @@ def main(argv: list[str] | None = None) -> int:
     prov.add_argument("--include-test-databases", action="store_true")
     admin = commands.add_parser("provision-admin", help="create or verify the administrator account")
     admin.add_argument("--update-password", action="store_true")
+    commands.add_parser("demo-init", help="create the internal, disabled demo-operator identity")
+    commands.add_parser("demo-set-code", help="set or rotate the demonstration access code (read without echo)")
+    commands.add_parser("demo-status", help="show recent demonstration sessions (no secrets)")
+    commands.add_parser("demo-force-end", help="end the live demonstration session and run cleanup")
     args = parser.parse_args(argv)
     try:
         if args.command == "provision-admin":
             return asyncio.run(_provision_admin(args.update_password))
+        demo = {"demo-init": _demo_init, "demo-set-code": _demo_set_code, "demo-status": _demo_status, "demo-force-end": _demo_force_end}
+        if args.command in demo:
+            return asyncio.run(demo[args.command]())
         if args.command == "provision-databases":
             provision(load_admin_settings(), args.include_test_databases)
             return 0

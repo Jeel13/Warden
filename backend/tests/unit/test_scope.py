@@ -84,6 +84,19 @@ def test_only_foundation_routes_registered(set_env):
     assert route_set(build(set_env)) == FOUNDATION_ROUTES | APPROVED_ROUTES
 
 
+DEMO_ROUTES = {("/api/v1/demo/availability", "GET"), ("/api/v1/demo/session", "POST"), ("/api/v1/demo/session", "GET"),
+               ("/api/v1/demo/session/end", "POST"), ("/api/v1/demo/steps/{step_id}", "POST"),
+               ("/api/v1/demo/approvals/{approval_id}/{verb}", "POST"), ("/api/v1/demo/requests", "GET"),
+               ("/api/v1/demo/requests/{api_request_id}", "GET"), ("/api/v1/demo/approvals/{approval_id}", "GET"),
+               ("/api/v1/demo/delegation", "GET"), ("/api/v1/demo/audit", "GET")}
+
+
+def test_demo_routes_are_mounted_only_when_enabled(set_env):
+    """Specification 10: the hosted judge demonstration is off by default; when on, it adds exactly these routes."""
+    assert not route_set(build(set_env)) & DEMO_ROUTES
+    assert route_set(build(set_env, DEMO_ENABLED="true")) == FOUNDATION_ROUTES | APPROVED_ROUTES | DEMO_ROUTES
+
+
 def test_docs_routes_appear_only_when_enabled(set_env):
     assert route_set(build(set_env, DOCS_ENABLED="true")) == FOUNDATION_ROUTES | APPROVED_ROUTES | DOC_ROUTES
 
@@ -149,4 +162,4 @@ def test_approved_routes_never_offer_hard_deletes_or_public_management(set_env):
     routes = route_set(build(set_env))
     assert not [r for r in routes if r[1] in ("DELETE", "PUT") and not r[0].startswith("/gateway/")]
     first_segments = {path.split("/")[3] for path, _ in routes if path.startswith("/api/v1/")}
-    assert first_segments == {"auth", "agents", "services", "policies", "agent", "customer", "delegations", "task-grants", "approvals", "dashboard", "gateway-requests", "audit-events"}
+    assert first_segments == {"auth", "agents", "services", "policies", "agent", "customer", "delegations", "task-grants", "approvals", "dashboard", "gateway-requests", "audit-events"}  # "demo" only when DEMO_ENABLED

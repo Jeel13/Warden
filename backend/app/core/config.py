@@ -82,6 +82,13 @@ class Settings(BaseSettings):
     task_max_ttl_seconds: int = Field(default=3600, ge=60, le=3600)
 
     admin_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    # Specification 10: the hosted judge demonstration. Off unless explicitly enabled; local deployments are unchanged.
+    demo_enabled: bool = False
+    demo_session_seconds: int = Field(default=1800, ge=60, le=7200)
+    demo_idle_seconds: int = Field(default=600, ge=60, le=3600)
+    # Bounds fixture growth and resource use: sessions created (any outcome) per rolling hour and day.
+    demo_max_sessions_per_hour: int = Field(default=12, ge=1, le=120)
+    demo_max_sessions_per_day: int = Field(default=100, ge=1, le=2000)
     agent_credential_default_ttl_seconds: int = Field(default=86400, ge=60)
     agent_credential_max_ttl_seconds: int = Field(default=604800, ge=60, le=2_592_000)
 

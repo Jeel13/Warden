@@ -90,44 +90,55 @@ async def list_requests(
 
 @router.get("/{request_id}")
 async def get_request(request: Request, request_id: uuid.UUID, principal: AdminPrincipal = Depends(current_admin)):
-    org = principal.organization_id
     async with transaction(request) as session:
-        row = (await session.execute(_base().where(ApiRequest.id == request_id, ApiRequest.organization_id == org))).one_or_none()
-        if row is None:
-            raise ApiError("not_found")
-        r = row[0]
-        view = _summary(row)
-        evidence = r.evidence or []
-        ids = {uuid.UUID(e["policy_id"]) for e in evidence if e.get("policy_id")}
-        names = {}
-        if ids:
-            names = {p_id: name for p_id, name in await session.execute(
-                select(Policy.id, Policy.name).where(Policy.id.in_(ids), Policy.organization_id == org))}
-        view["evidence"] = [{**e, "policy_name": names.get(uuid.UUID(e["policy_id"])) if e.get("policy_id") else None} for e in evidence]
-        reason = r.reason_code
-        view["explanation"] = EXPLANATIONS.get(external_reason(reason)) if reason else None
-        view["external_reason_code"] = external_reason(reason) if reason else None
-        res = await session.scalar(select(BudgetReservation).where(BudgetReservation.api_request_id == r.id,
-                                                                   BudgetReservation.organization_id == org))
-        view["reservation"] = None if res is None else {
-            "id": str(res.id), "amount_cents": res.amount_cents, "status": res.status, "delegation_id": str(res.delegation_id),
-            "task_grant_id": str(res.task_grant_id) if res.task_grant_id else None, "created_at": res.created_at.isoformat(),
-            "settled_at": res.settled_at.isoformat() if res.settled_at else None}
-        view["delegation"] = None
-        if r.delegation_id:
-            d = await session.scalar(select(Delegation).where(Delegation.id == r.delegation_id, Delegation.organization_id == org))
-            if d is not None:
-                subject = await session.scalar(select(ExternalUser.subject).where(ExternalUser.id == d.external_user_id))
-                view["delegation"] = {"id": str(d.id), "status": d.status, "customer_reference": subject}
-        view["task"] = None
-        if r.task_grant_id:
-            t = await session.scalar(select(TaskGrant).where(TaskGrant.id == r.task_grant_id, TaskGrant.organization_id == org))
-            if t is not None:
-                view["task"] = {"id": str(t.id), "status": t.status}
-        events = (await session.scalars(select(AuditEvent).where(
-            AuditEvent.organization_id == org, or_(AuditEvent.request_id == r.id, AuditEvent.target_id == r.id))
-            .order_by(AuditEvent.created_at, AuditEvent.event_type).limit(50))).all()
-        view["audit_events"] = [{"id": str(e.id), "event_type": e.event_type, "created_at": e.created_at.isoformat(),
-                                 "actor_type": e.actor_type, "metadata": redact(e.event_metadata)} for e in events]
-        view["trace"] = explain(r.trace)
+        view = await request_detail(session, principal.organization_id, request_id)
+    if view is None:
+        raise ApiError("not_found")
+    return view
+
+
+async def request_detail(session, org: uuid.UUID, request_id: uuid.UUID, scope=None) -> dict | None:
+    """The request inspector view. `scope` is an optional extra WHERE clause on ApiRequest (the hosted
+    demonstration restricts visitors to their own session's requests). None when not found or out of scope."""
+    stmt = _base().where(ApiRequest.id == request_id, ApiRequest.organization_id == org)
+    if scope is not None:
+        stmt = stmt.where(scope)
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        return None
+    r = row[0]
+    view = _summary(row)
+    evidence = r.evidence or []
+    ids = {uuid.UUID(e["policy_id"]) for e in evidence if e.get("policy_id")}
+    names = {}
+    if ids:
+        names = {p_id: name for p_id, name in await session.execute(
+            select(Policy.id, Policy.name).where(Policy.id.in_(ids), Policy.organization_id == org))}
+    view["evidence"] = [{**e, "policy_name": names.get(uuid.UUID(e["policy_id"])) if e.get("policy_id") else None} for e in evidence]
+    reason = r.reason_code
+    view["explanation"] = EXPLANATIONS.get(external_reason(reason)) if reason else None
+    view["external_reason_code"] = external_reason(reason) if reason else None
+    res = await session.scalar(select(BudgetReservation).where(BudgetReservation.api_request_id == r.id,
+                                                               BudgetReservation.organization_id == org))
+    view["reservation"] = None if res is None else {
+        "id": str(res.id), "amount_cents": res.amount_cents, "status": res.status, "delegation_id": str(res.delegation_id),
+        "task_grant_id": str(res.task_grant_id) if res.task_grant_id else None, "created_at": res.created_at.isoformat(),
+        "settled_at": res.settled_at.isoformat() if res.settled_at else None}
+    view["delegation"] = None
+    if r.delegation_id:
+        d = await session.scalar(select(Delegation).where(Delegation.id == r.delegation_id, Delegation.organization_id == org))
+        if d is not None:
+            subject = await session.scalar(select(ExternalUser.subject).where(ExternalUser.id == d.external_user_id))
+            view["delegation"] = {"id": str(d.id), "status": d.status, "customer_reference": subject}
+    view["task"] = None
+    if r.task_grant_id:
+        t = await session.scalar(select(TaskGrant).where(TaskGrant.id == r.task_grant_id, TaskGrant.organization_id == org))
+        if t is not None:
+            view["task"] = {"id": str(t.id), "status": t.status}
+    events = (await session.scalars(select(AuditEvent).where(
+        AuditEvent.organization_id == org, or_(AuditEvent.request_id == r.id, AuditEvent.target_id == r.id))
+        .order_by(AuditEvent.created_at, AuditEvent.event_type).limit(50))).all()
+    view["audit_events"] = [{"id": str(e.id), "event_type": e.event_type, "created_at": e.created_at.isoformat(),
+                             "actor_type": e.actor_type, "metadata": redact(e.event_metadata)} for e in events]
+    view["trace"] = explain(r.trace)
     return view

@@ -628,8 +628,19 @@ async def test_consecutive_sessions_consent_expiry_and_suspension(app, engine, h
         await second.c.aclose()
 
 
-async def test_consent_by_another_customer_account_is_revoked_and_never_used(app, engine, hub):
-    """Found in the checkpoint 3 rehearsal: consent approved while signed in as a different (seeded) customer."""
+def bypass_consent_guard(monkeypatch):
+    """Simulates a failure of the consent identity binding, to exercise the defenses behind it."""
+    from app.demo import consent_guard
+
+    async def allow(*args, **kwargs):
+        return True
+    monkeypatch.setattr(consent_guard, "subject_allowed", allow)
+    monkeypatch.setattr(consent_guard, "approver_allowed", allow)
+
+
+async def test_runner_revokes_a_foreign_delegation_even_if_the_consent_guard_were_bypassed(app, engine, hub, monkeypatch):
+    """Defense in depth (found in the checkpoint 3 rehearsal): consent approved by a different customer account."""
+    bypass_consent_guard(monkeypatch)
     v = await start(app)
     try:
         await run_until(v, "request_delegation")
@@ -653,8 +664,9 @@ async def test_consent_by_another_customer_account_is_revoked_and_never_used(app
         await v.c.aclose()
 
 
-async def test_cleanup_revokes_delegations_started_by_the_session_whoever_approved_them(app, engine, hub):
-    """Even if the runner never saw the exchange (for example a crash), session end revokes that authority."""
+async def test_cleanup_revokes_delegations_started_by_the_session_whoever_approved_them(app, engine, hub, monkeypatch):
+    """Defense in depth: even if the guard were bypassed and the runner never saw the exchange, session end revokes it."""
+    bypass_consent_guard(monkeypatch)
     v = await start(app)
     try:
         await run_until(v, "request_delegation")
@@ -676,3 +688,122 @@ async def test_cleanup_revokes_delegations_started_by_the_session_whoever_approv
         assert status == "revoked"
     finally:
         await v.c.aclose()
+
+
+
+# ------------------------------------------------------------------ consent identity binding (pre-deployment review)
+async def _consent_id(v: Visitor) -> str:
+    return (await v.session())["consent_path"].rsplit("/", 1)[1]
+
+
+async def test_another_customer_cannot_sign_in_to_a_demonstration_consent(app, engine, hub):
+    v = await start(app)
+    try:
+        await run_until(v, "request_delegation")
+        consent_id = await _consent_id(v)
+        login, _ = await customer_login(app, consent_id, "customer_001", hub.passwords["customer_001"])  # valid credentials
+        assert login.status_code == 401 and login.json()["error"]["code"] == "invalid_credentials"
+        # another demonstration customer (fixtures of a different prefix, active, with a known password)
+        other = await app.state.demo.hub.create_fixtures("d0ddba110", uuid.uuid4())
+        login, _ = await customer_login(app, consent_id, other["customers"]["own"], other["own_customer_password"])
+        assert login.status_code == 401
+        async with engine.connect() as conn:
+            sessions = (await conn.execute(text("select count(*) from customer_sessions where consent_session_id = :c"), {"c": consent_id})).scalar_one()
+            consent = (await conn.execute(text("select status, external_user_id from consent_sessions where id = :c"), {"c": consent_id})).one()
+            refused = (await conn.execute(text("select count(*) from audit_events where event_type = 'customer.login_failed' and target_id = :c "
+                                               "and metadata->>'reason' = 'demo_customer_mismatch'"), {"c": consent_id})).scalar_one()
+        assert sessions == 0 and tuple(consent) == ("pending", None) and refused == 2
+        waiting = await v.step("complete_delegation")
+        assert waiting.json()["state"] == "waiting_for_customer"  # nothing was approved
+        await v.consent()  # the session's own fictional customer still can
+        assert (await v.step("complete_delegation")).json()["state"] == "done"
+    finally:
+        await hub.sql("delete from orders where customer_id like 'd0ddba110%'")
+        await hub.sql("delete from customers where id like 'd0ddba110%'")
+        await v.c.aclose()
+
+
+async def test_a_mismatched_customer_session_cannot_decide_a_demonstration_consent(app, engine):
+    """Defense in depth behind sign-in: a customer session for another customer bound to this consent."""
+    from app.delegation.customer_auth import create_customer_session
+    from app.delegation.models import ExternalUser
+    from app.identity.tokens import customer_csrf_token_for
+    v = await start(app)
+    try:
+        await run_until(v, "request_delegation")
+        consent_id = await _consent_id(v)
+        session = await live(app)
+        async with app.state.session_factory() as s, s.begin():
+            user = await s.scalar(select(ExternalUser).where(ExternalUser.organization_id == session.organization_id,
+                                                             ExternalUser.subject == "customer_001"))
+            if user is None:
+                user = ExternalUser(organization_id=session.organization_id, issuer="merchanthub-demo", subject="customer_001")
+                s.add(user)
+                await s.flush()
+            token, _ = await create_customer_session(s, organization_id=session.organization_id, external_user_id=user.id,
+                                                     consent_session_id=uuid.UUID(consent_id), not_after=None)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost", headers={"Origin": ORIGIN},
+                               cookies={"warden_customer_session": token}) as forged:
+            scope = (await forged.get(f"/api/v1/customer/consents/{consent_id}")).json()["scope_hash"]
+            for verb in ("approve", "reject"):
+                r = await forged.post(f"/api/v1/customer/consents/{consent_id}/{verb}", json={"scope_hash": scope},
+                                      headers={"X-CSRF-Token": customer_csrf_token_for(token)})
+                assert r.status_code == 409, (verb, r.text)
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("select status from consent_sessions where id = :c"), {"c": consent_id})).scalar_one() == "pending"
+            assert (await conn.execute(text("select count(*) from delegations where consent_session_id = :c"), {"c": consent_id})).scalar_one() == 0
+    finally:
+        await v.c.aclose()
+
+
+async def test_no_code_or_credential_for_a_consent_decided_by_the_wrong_customer(app, engine, hub, monkeypatch):
+    """If a wrong-customer approval ever existed (for example from before this check), the agent gets nothing."""
+    from tests.integration.gateway_support import bearer
+    v = await start(app)
+    try:
+        await run_until(v, "request_delegation")
+        consent_id = await _consent_id(v)
+        session = await live(app)
+        token = app.state.demo.vault[session.id]["tokens"]["assistant"]
+        with monkeypatch.context() as m:
+            bypass_consent_guard(m)
+            _, customer = await customer_login(app, consent_id, "customer_001", hub.passwords["customer_001"])
+            assert (await customer_approve(customer, consent_id)).status_code == 200
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as agent:
+            pickup = await agent.get(f"/api/v1/agent/delegation-requests/{consent_id}", headers=bearer(token))
+            assert pickup.status_code == 400 and pickup.json()["error"]["code"] == "invalid_grant" and "wdc_" not in pickup.text
+            ex = await agent.post(f"/api/v1/agent/delegation-requests/{consent_id}/exchange", headers=bearer(token),
+                                  json={"code": "wdc_" + "x" * 43})
+            assert ex.status_code == 400 and "token" not in ex.json()
+        async with engine.connect() as conn:
+            consent = (await conn.execute(text("select code_hash from consent_sessions where id = :c"), {"c": consent_id})).one()
+            delegated = (await conn.execute(text("select count(*) from credentials c join delegations d on d.id = c.delegation_id "
+                                                 "where d.consent_session_id = :c"), {"c": consent_id})).scalar_one()
+            issued = (await conn.execute(text("select count(*) from audit_events where event_type = 'delegation.code_issued' "
+                                              "and target_id = :c"), {"c": consent_id})).scalar_one()
+        assert consent.code_hash is None and delegated == 0 and issued == 0  # the minted code was rolled back
+        assert (await v.step("complete_delegation")).json()["state"] == "failed"
+    finally:
+        await v.c.aclose()
+
+
+async def test_consent_outside_the_demonstration_is_unchanged_with_the_demo_enabled(app, engine, hub):
+    """A bootstrap credential that no demonstration session issued: any entitled customer may consent, as before."""
+    from app.audit.service import AuditContext
+    from app.identity.schemas import CredentialCreate
+    from tests.integration.gateway_support import bearer
+    async with app.state.session_factory() as s, s.begin():
+        operator = await app.state.demo._operator(s)
+        agents = await app.state.demo._agent_ids(s, operator)
+        _, token = await app.state.demo._agents(s, operator).issue_credential(
+            agents["assistant"], CredentialCreate(label="non-demo", ttl_seconds=600), AuditContext("system"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as agent:
+        req = (await agent.post("/api/v1/agent/delegation-requests", headers=bearer(token), json={
+            "service_slug": "merchanthub", "operations": ["orders.read"], "limits": {}, "ttl_seconds": 600})).json()
+        login, customer = await customer_login(app, req["id"], "customer_001", hub.passwords["customer_001"])
+        assert login.status_code == 200
+        assert (await customer_approve(customer, req["id"])).status_code == 200
+        code = (await agent.get(f"/api/v1/agent/delegation-requests/{req['id']}", headers=bearer(token))).json()["authorization_code"]
+        ex = await agent.post(f"/api/v1/agent/delegation-requests/{req['id']}/exchange", headers=bearer(token), json={"code": code})
+        assert ex.status_code == 201
+        assert (await agent.get("/gateway/merchanthub/orders/1042", headers=bearer(ex.json()["token"]))).status_code == 200

@@ -12,6 +12,7 @@ from app.core.transaction import transaction
 from app.delegation import service
 from app.delegation.models import Delegation
 from app.delegation.schemas import CodeExchange, DelegationRequestCreate, TaskCreate
+from app.demo import consent_guard
 from app.identity.authenticator import AgentPrincipal, principal_with_purpose
 from sqlalchemy import select
 
@@ -57,6 +58,8 @@ async def create_delegation_request(request: Request, principal: AgentPrincipal 
 async def read_delegation_request(request: Request, request_id: uuid.UUID, principal: AgentPrincipal = Depends(bootstrap)):
     async with transaction(request) as session:
         row, code = await service.read_request_for_agent(session, principal, request_id, _ctx(request, principal))
+        if code is not None and not await consent_guard.approver_allowed(request, session, request_id):
+            raise ApiError("invalid_grant")  # hosted demonstration, wrong customer: rolled back, no code is issued
         delegation_id = await session.scalar(select(Delegation.id).where(
             Delegation.organization_id == row.organization_id, Delegation.consent_session_id == row.id))
         return JSONResponse(_request_view(request, row, code, delegation_id), headers=NO_STORE)
@@ -67,6 +70,8 @@ async def exchange(request: Request, request_id: uuid.UUID, principal: AgentPrin
     body = await read_model(request, CodeExchange)
     async with transaction(request) as session:
         credential, token, delegation = await service.exchange_code(session, principal, request_id, body.code, _ctx(request, principal))
+        if not await consent_guard.approver_allowed(request, session, request_id):
+            raise ApiError("invalid_grant")  # rolled back: the credential is never committed or returned
         payload = {"credential_id": str(credential.id), "token": token, "purpose": "delegated",
                    "delegation_id": str(delegation.id), "expires_at": credential.expires_at.isoformat()}
     return JSONResponse(payload, status_code=201, headers=NO_STORE)

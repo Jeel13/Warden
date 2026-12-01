@@ -23,6 +23,7 @@ from app.delegation.customer_auth import (
 from app.delegation.identity_client import IdentityRejected, IdentityUnavailable
 from app.delegation.models import ConsentSession, CustomerSession, ExternalUser, UsedAssertion
 from app.delegation.schemas import ConsentDecision, CustomerLogin, DelegationRead
+from app.demo import consent_guard
 from app.identity.admin_deps import origin_allowed
 from app.identity.tokens import customer_csrf_token_for
 from app.organizations.models import Organization
@@ -89,6 +90,16 @@ async def login(request: Request):
     except AssertionInvalid as exc:
         raise _fail(request, f"assertion_{exc.reason}") from None
 
+    if body.consent_session_id is not None:  # hosted demonstration: only the session's own fictional customer
+        async with request.app.state.session_factory() as session:
+            allowed = await consent_guard.subject_allowed(request, session, body.consent_session_id, identity.subject)
+        if not allowed:
+            limiter.record_failure(address, body.username)
+            async with transaction(request) as session:
+                await audit.record(session, AuditContext("anonymous", None, _request_id(request)), organization_id=org_id,
+                                   event_type="customer.login_failed", target_type="consent_session",
+                                   target_id=body.consent_session_id, metadata={"reason": "demo_customer_mismatch"})
+            raise _fail(request, "demo_customer_mismatch")
     try:
         async with transaction(request) as session:
             session.add(UsedAssertion(jti=identity.jti, expires_at=service.now()))  # replay protection: one use per jti
@@ -138,6 +149,9 @@ async def view_consent(request: Request, consent_id: uuid.UUID, customer: Custom
 
 async def _decide(request: Request, consent_id: uuid.UUID, customer: CustomerPrincipal, approve: bool):
     body = await read_model(request, ConsentDecision)
+    async with request.app.state.session_factory() as session:  # defense in depth behind the sign-in check
+        if not await consent_guard.subject_allowed(request, session, consent_id, customer.subject):
+            raise ApiError("invalid_transition")
     entitled, active = None, False
     if approve:  # current, authoritative entitlements: fetched before the transaction, never held across it
         try:

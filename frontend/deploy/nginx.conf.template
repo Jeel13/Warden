@@ -1,0 +1,76 @@
+# Warden production frontend (Specification 09). Serves the built app and proxies /api/ and /health/ to the
+# backend. The gateway is never served here. ${GATEWAY_PUBLIC_ORIGIN} is substituted at container start.
+server_tokens off;
+
+map $request_uri $warden_ambiguous {
+    default 0;
+    # Raw request target, before nginx normalizes anything: dot segments, encoded dots, slashes, backslashes, NUL.
+    "~*(^|/)\.\.?(/|\?|#|$)" 1;
+    "~*%2e|%2f|%5c|%00" 1;
+    "~\\\\" 1;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name _;
+    ssl_certificate     /etc/nginx/tls/cert.pem;
+    ssl_certificate_key /etc/nginx/tls/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    merge_slashes on;
+    client_max_body_size 64k;
+    root /usr/share/nginx/html;
+
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Strict-Transport-Security "max-age=300" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    # 1. Refuse ambiguous raw targets before location matching or proxying (never forwarded).
+    if ($warden_ambiguous) {
+        return 400 '{"error":{"code":"invalid_path","message":"Ambiguous paths are not accepted."}}';
+    }
+    default_type application/json;
+
+    # 2. The gateway lives on the backend origin only (matched on the normalized, decoded path, any case).
+    location ~* ^/gateway(/|$) {
+        return 404 '{"error":{"code":"not_found","message":"The gateway is served on the backend origin, not the frontend.","gateway_origin":"${GATEWAY_PUBLIC_ORIGIN}"}}';
+    }
+
+    # 3. Same-origin API and health. No URI part in proxy_pass: the original request URI is forwarded unchanged.
+    location /api/ {
+        proxy_pass http://backend:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_redirect off;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 30s;
+    }
+    location /health/ {
+        proxy_pass http://backend:8000;
+        proxy_set_header Host $host;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 10s;
+    }
+
+    # 4. Built assets (content-hashed) and the single-page app fallback for deep links.
+    location /assets/ {
+        default_type application/octet-stream;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        try_files $uri =404;
+    }
+    location / {
+        default_type text/html;
+        add_header Cache-Control "no-cache" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Strict-Transport-Security "max-age=300" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+        try_files $uri /index.html;
+    }
+}

@@ -44,6 +44,7 @@ class ReservationRequest:
     amount_cents: int
     idempotency_scope: str
     request_hash: str
+    legacy_scopes: tuple[str, ...] = ()  # pre-Specification 07 scopes of the same operation (compatibility)
 
 
 def evidence_of(decision: Decision) -> list[dict[str, Any]]:
@@ -157,7 +158,8 @@ class RequestRecorder:
         credential = await session.scalar(select(Credential).where(Credential.id == p.credential_id))
         agent_status = await session.scalar(select(Agent.status).where(Agent.id == p.agent_id))
         existing = await session.scalar(select(BudgetReservation).where(
-            BudgetReservation.idempotency_scope == reservation.idempotency_scope))
+            BudgetReservation.idempotency_scope.in_((reservation.idempotency_scope, *reservation.legacy_scopes)))
+            .order_by(BudgetReservation.created_at).limit(1))
         if existing is not None:
             if existing.request_hash == reservation.request_hash:
                 raise ReservationRefused("duplicate_request", existing.api_request_id)

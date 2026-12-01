@@ -133,3 +133,49 @@ async def test_a_reservation_cannot_be_released_twice(env, hub, engine, monkeypa
     await asyncio.gather(*[settler() for _ in range(5)], return_exceptions=True)
     assert await reservations(engine, d["delegation_id"]) == [(1000, "consumed"), (2500, "released")]
     assert await counters(engine, d["delegation_id"], task["id"]) == (1000, (1000, 1))  # released exactly once
+
+
+# ------------------------------------------------------------------ Specification 09: upgrade compatibility
+async def test_a_reservation_made_before_the_scope_change_still_blocks_a_retry(env, transport, hub, engine):
+    """Reservations from before Specification 07 carry the task-inclusive scope. A retry with the same key under
+    the same task must still be a duplicate (409), with no second reservation and no second refund."""
+    import hashlib
+    _, world, client, _, d = env
+    task = (await create_task(client, d["token"], max_budget_operations=2)).json()
+    headers = {"Idempotency-Key": "k-legacy-" + uuid.uuid4().hex}
+    first = await refund(client, task["token"], 2500, headers=headers)
+    assert first.status_code == 201
+    legacy_raw = (f"{world.tenant.org_id}:{world.agents['assistant']['id']}:{d['delegation_id']}:{task['id']}:"
+                  f"orders.refund:{headers['Idempotency-Key']}")
+    async with engine.begin() as c:  # rewrite the stored scope as the Specification 06 code computed it
+        await c.execute(text("update budget_reservations set idempotency_scope = :s where api_request_id = cast(:r as uuid)"),
+                        {"s": hashlib.sha256(legacy_raw.encode()).hexdigest(), "r": first.headers["x-request-id"]})
+    again = await refund(client, task["token"], 2500, headers=headers)
+    assert again.status_code == 409 and again.json()["error"]["code"] == "duplicate_request"
+    changed = await refund(client, task["token"], 2400, headers=headers)
+    assert changed.status_code == 409 and changed.json()["error"]["code"] == "idempotency_key_conflict"
+    assert await hub_refunds(hub) == (2500, 1) and len(await reservations(engine, d["delegation_id"])) == 1
+
+
+async def test_a_pre_upgrade_reservation_blocks_a_retry_through_another_task(env, transport, hub, engine):
+    """The cross-task case: the reservation was made before Specification 07 under task A (task-inclusive scope).
+    A retry with the same key through a different task B must be a duplicate, never a second refund."""
+    import hashlib
+    _, world, client, _, d = env
+    task_a = (await create_task(client, d["token"], max_budget_operations=2)).json()
+    headers = {"Idempotency-Key": "k-legacy-x-" + uuid.uuid4().hex}
+    first = await refund(client, task_a["token"], 2500, headers=headers)
+    assert first.status_code == 201
+    legacy_raw = (f"{world.tenant.org_id}:{world.agents['assistant']['id']}:{d['delegation_id']}:{task_a['id']}:"
+                  f"orders.refund:{headers['Idempotency-Key']}")
+    async with engine.begin() as c:
+        await c.execute(text("update budget_reservations set idempotency_scope = :s where api_request_id = cast(:r as uuid)"),
+                        {"s": hashlib.sha256(legacy_raw.encode()).hexdigest(), "r": first.headers["x-request-id"]})
+    task_b = (await create_task(client, d["token"], max_budget_operations=2)).json()
+    again = await refund(client, task_b["token"], 2500, headers=headers)
+    assert again.status_code == 409 and again.json()["error"]["code"] == "duplicate_request"
+    changed = await refund(client, task_b["token"], 2400, headers=headers)
+    assert changed.status_code == 409 and changed.json()["error"]["code"] == "idempotency_key_conflict"
+    assert await hub_refunds(hub) == (2500, 1) and len(await reservations(engine, d["delegation_id"])) == 1
+    fresh = await refund(client, task_b["token"], 2500)  # a new logical operation (new key) is still allowed
+    assert fresh.status_code == 201 and await hub_refunds(hub) == (5000, 2)

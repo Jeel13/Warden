@@ -130,6 +130,24 @@ def idempotency_scope(principal: AgentPrincipal, authority: Authority, operation
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def legacy_idempotency_scope(principal: AgentPrincipal, authority: Authority, operation_id: str, client_key: str,
+                             task_grant_id: uuid.UUID | None) -> str:
+    """The Specification 06 scope, which included the task. Reservations created before the Specification 07
+    upgrade carry it, and their client keys are not stored, so they cannot be migrated. Duplicate checks look it
+    up for every task of the same delegation that holds a reservation (see `legacy_idempotency_scopes`), so a
+    retry of such an operation is recognized and never executed again, through the same task or another one."""
+    raw = f"{principal.organization_id}:{principal.agent_id}:{authority.delegation_id}:{task_grant_id or '-'}:{operation_id}:{client_key}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def legacy_idempotency_scopes(principal: AgentPrincipal, authority: Authority, operation_id: str, client_key: str,
+                              task_grant_ids) -> tuple[str, ...]:
+    """Legacy scopes for the no-task form, the current task and every task of this delegation with a reservation.
+    The set is bounded by the delegation's own reservations."""
+    tasks = {None, authority.task_grant_id, *task_grant_ids}
+    return tuple(sorted(legacy_idempotency_scope(principal, authority, operation_id, client_key, t) for t in tasks))
+
+
 def request_hash(operation_id: str, path_params: dict[str, str], body: dict | None) -> str:
     payload = {"operation": operation_id, "path": path_params, "body": body}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

@@ -23,6 +23,10 @@ x-warden-runtime-env: &warden-runtime-env
   AGENT_CREDENTIAL_DEFAULT_TTL_SECONDS: ${AGENT_CREDENTIAL_DEFAULT_TTL_SECONDS:-86400}
   AGENT_CREDENTIAL_MAX_TTL_SECONDS: ${AGENT_CREDENTIAL_MAX_TTL_SECONDS:-604800}
 
+x-demo-customer-passwords: &demo-customer-passwords
+  MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD: ${MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD:?set MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD in .env}
+  MERCHANTHUB_DEMO_CUSTOMER_002_PASSWORD: ${MERCHANTHUB_DEMO_CUSTOMER_002_PASSWORD:?set MERCHANTHUB_DEMO_CUSTOMER_002_PASSWORD in .env}
+
 x-merchanthub-db-env: &merchanthub-db-env
   POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST in .env}
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
@@ -32,8 +36,7 @@ x-merchanthub-db-env: &merchanthub-db-env
   MERCHANTHUB_IDENTITY_SIGNING_KEY: ${MERCHANTHUB_IDENTITY_SIGNING_KEY:?set MERCHANTHUB_IDENTITY_SIGNING_KEY in .env}
   IDENTITY_ISSUER: ${IDENTITY_ISSUER:-merchanthub-demo}
   IDENTITY_AUDIENCE: ${IDENTITY_AUDIENCE:-warden}
-  MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD: ${MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD:?set MERCHANTHUB_DEMO_CUSTOMER_001_PASSWORD in .env}
-  MERCHANTHUB_DEMO_CUSTOMER_002_PASSWORD: ${MERCHANTHUB_DEMO_CUSTOMER_002_PASSWORD:?set MERCHANTHUB_DEMO_CUSTOMER_002_PASSWORD in .env}
+  # Demo customer passwords are not here: only the on-demand merchant-hub-provision (seed) and test services get them.
 
 services:
   db:
@@ -126,6 +129,18 @@ services:
         condition: service_healthy
     networks: [private]
 
+  # On-demand MerchantHub provisioning (schema and demo data). The only MerchantHub service that receives the
+  # demo customer passwords, which `seed` stores as scrypt hashes. Never started by `docker compose up`.
+  merchant-hub-provision:
+    profiles: [tools]
+    build: ./demo/merchant_hub
+    environment:
+      <<: [*merchanthub-db-env, *demo-customer-passwords]
+      MERCHANTHUB_DB_NAME: ${MERCHANTHUB_DB_NAME:?set MERCHANTHUB_DB_NAME in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [private]
   merchant-hub-test:
     profiles: [tools]
     build:
@@ -133,7 +148,7 @@ services:
       args:
         WITH_DEV: "true"
     environment:
-      <<: *merchanthub-db-env
+      <<: [*merchanthub-db-env, *demo-customer-passwords]
       MERCHANTHUB_DB_NAME: merchanthub_test
     command: ["pytest"]
     depends_on:

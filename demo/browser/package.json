@@ -1,8 +1,13 @@
 {
   "name": "warden-browser-check",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Real-browser verification of the Warden dashboard against the isolated warden-browser Compose project.",
-  "scripts": { "check": "node check.mjs" },
-  "devDependencies": { "playwright-core": "1.65.1" }
+  "scripts": {
+    "check": "node check.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
 }

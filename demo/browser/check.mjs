@@ -1,5 +1,6 @@
-// Drives the installed Google Chrome (playwright-core, channel "chrome") against the ISOLATED stack started by
-// demo/browser/stack.sh (frontend http://127.0.0.1:15173, backend http://127.0.0.1:18000). Never point it at the
+// Drives the installed Google Chrome (playwright-core, channel "chrome") against an ISOLATED project: by default the
+// dev-server stack of demo/browser/stack.sh (http://127.0.0.1:15173, backend :18000), or with UI_URL and API_URL the
+// production-served warden-demo project (https://127.0.0.1:28443, backend http://127.0.0.1:28000). Never the
 // development stack: it executes a real (simulated) refund on the isolated MerchantHub.
 // Environment: ADMIN_USERNAME, ADMIN_PASSWORD, CUSTOMER_PASSWORD (customer_001). Screenshots go to SHOTS (default /tmp).
 import { chromium } from "playwright-core";
@@ -7,7 +8,9 @@ import { mkdirSync } from "node:fs";
 
 const UI = process.env.UI_URL ?? "http://127.0.0.1:15173";
 const API = process.env.API_URL ?? "http://127.0.0.1:18000";
-if (!UI.includes(":15173") || !API.includes(":18000")) throw new Error("refusing: browser checks run only against the isolated stack");
+// Only the isolated projects: warden-browser (dev server, 15173/18000) or warden-demo (production server, 28443/28000).
+const ISOLATED = [["http://127.0.0.1:15173", "http://127.0.0.1:18000"], ["https://127.0.0.1:28443", "http://127.0.0.1:28000"]];
+if (!ISOLATED.some(([u, a]) => u === UI && a === API)) throw new Error("refusing: browser checks run only against an isolated project");
 const SHOTS = process.env.SHOTS ?? "/tmp/warden-browser-shots";
 mkdirSync(SHOTS, { recursive: true });
 const { ADMIN_USERNAME, ADMIN_PASSWORD, CUSTOMER_PASSWORD } = process.env;
@@ -35,7 +38,8 @@ async function agentCall(method, path, token, body, headers = {}) {
 }
 
 const browser = await chromium.launch({ channel: "chrome", headless: true });
-const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+// The production evaluation server uses a self-signed loopback certificate.
+const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: UI.startsWith("https:") });
 const page = await context.newPage();
 const consoleMessages = [];
 page.on("console", (m) => consoleMessages.push(`${m.type()}: ${m.text()}`));
@@ -150,7 +154,7 @@ await step("customer signs in and approves consent in the browser", async () => 
     operations: ["products.read", "orders.read", "orders.tracking", "orders.refund"], limits: { budget_cents: 20000, max_amount_cents: 20000 }, ttl_seconds: 3600 });
   expect(r.status === 201, "delegation request " + r.status + " " + JSON.stringify(r.body) + " boot=" + typeof boot + (boot ?? "").slice(0, 4));
   consentId = r.body.id;
-  const customer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const customer = await browser.newContext({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: UI.startsWith("https:") });
   const cp = await customer.newPage();
   await cp.goto(`${UI}/consent/${consentId}`);
   await cp.getByLabel(/customer id/i).fill("customer_001");
@@ -310,7 +314,7 @@ await step("service endpoints show read-only schema, context and controls", asyn
 
 // ---------------------------------------------------------------- 9. customer revocation (browser)
 await step("customer revokes the delegation on the customer page", async () => {
-  const customer = await browser.newContext();
+  const customer = await browser.newContext({ ignoreHTTPSErrors: UI.startsWith("https:") });
   const cp = await customer.newPage();
   await cp.goto(`${UI}/customer`);
   await cp.getByLabel(/customer id/i).fill("customer_001");

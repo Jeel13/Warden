@@ -12,7 +12,7 @@ case "${1:-up}" in
     dc run --rm backend alembic upgrade head
     dc run --rm merchant-hub python -m merchant_hub.cli init-schema
     dc run --rm backend python -m app.cli seed
-    dc run --rm merchant-hub python -m merchant_hub.cli seed
+    dc run --rm merchant-hub-provision python -m merchant_hub.cli seed
     dc run --rm admin-provision python -m app.cli provision-admin
     echo "isolated stack: frontend http://127.0.0.1:15173  backend http://127.0.0.1:18000"
     ;;

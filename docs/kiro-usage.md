@@ -2,6 +2,42 @@
 
 This file records actual Kiro-assisted work. It is written from what was done in the session, not reconstructed.
 
+## Overview: how Kiro was used
+- **Steering:** four always-included steering documents (`.kiro/steering/product.md`, `security.md`, `structure.md`, `tech.md`) set the product scope, the mandatory security invariants, the architecture boundaries and the conventions. Every specification was checked against them.
+- **Specifications:** nine sequential specs in `.kiro/specs/NN-*/`, each with `requirements.md` (numbered acceptance criteria), `design.md` (pre-implementation findings, data model, decisions, a revised estimate) and `tasks.md` (ordered tasks with a coverage map from criteria to tasks):
+
+  | Spec | Topic |
+  |---|---|
+  | 01 | foundation |
+  | 02 | registry and MerchantHub |
+  | 03 | identity |
+  | 04 | policy engine |
+  | 05 | gateway |
+  | 06 | delegation and tasks |
+  | 07 | approvals |
+  | 08 | dashboard and audit |
+  | 09 | demo, deployment and submission |
+
+  Each specification was reviewed and accepted by the project owner before the next one started.
+- **Sequential implementation:** one task at a time, with its tests run, marked `[x]` only after verification. Scope changes and deviations were recorded in the spec and here rather than made silently.
+- **Pre-implementation verification:** from Specification 05 onwards, each spec began by verifying the previous one. That found the idempotency-scope defect (07), the default-upstream test exposure (07 follow-up) and the scope-compatibility defect (09).
+- **Testing practices actually used:**
+  - unit and real-PostgreSQL integration tests;
+  - Hypothesis property tests for the evaluator (`tests/unit/test_evaluator_properties.py`, 8 properties);
+  - one deliberate mutation check of the evaluator (recorded below: detected, 14 failures);
+  - concurrency tests with real row locks;
+  - failure injection: transport faults and database triggers;
+  - raw-socket path tests;
+  - real-browser verification with Google Chrome through `playwright-core`;
+  - fresh-installation runs in separate Compose projects.
+- **Defects found by verification**, all fixed, each with a regression test or recorded evidence:
+  - an idempotency scope that let a retry under a new task execute again (07);
+  - integration tests able to reach the development MerchantHub (07; the accidental refund was restored with authorization);
+  - the Vite proxy forwarding normalized `/api/../gateway` paths to the gateway (08);
+  - a pre-upgrade reservation compatibility gap (09);
+  - `%00` forwarded by the dev proxy (09).
+- **Implementation corrections:** where a test or browser run failed because of the test itself (fixture wiring, script races, client-side URL normalization), the test was fixed and the cause recorded; assertions were not weakened.
+
 ## Foundation specification (01-project-foundation)
 
 ### Process
@@ -541,3 +577,150 @@ Screenshots were kept in `/tmp/warden-browser-shots` (outside the repository).
 - Browsers other than Google Chrome (headless). Screen readers were not tested; only accessible names and roles used by the script were.
 - The admin list APIs paginate at 100. The UI shows at most 100 agents, services, policies, delegations and tasks.
 - The production build is built but not served or deployed. The dashboard runs on the Vite dev server.
+
+## Demo, deployment and submission (09-demo-and-testing)
+
+### Process
+1. **Pre-implementation verification:** development data, test isolation, the proxy fix, open tasks in Specifications 01 to 08, and dev stack health. This included reviewing the Specification 07 idempotency change for compatibility with existing records.
+2. **Specification:** requirements, design and tasks (revised estimate 8 to 10 hours), then tasks 1 to 10 in order.
+
+### Pre-implementation findings
+| Check | Result |
+|---|---|
+| Development MerchantHub | orders 1042, 1043, 2045, 2046 at `refunded_cents` 0; 0 refunds |
+| Specifications 01 to 08 | no open tasks |
+| Dev stack and frontend-origin test | healthy; 29/29 |
+| Git history and tracked files | no `.env` value, PEM block, `wd*_` token or cloud key |
+| `.kiro` | was in `.gitignore`; now tracked (only `.kiro/settings/` is ignored) |
+| License | none present; the owner must choose one |
+| Customer passwords | present in the long-running `merchant-hub` environment; moved to `merchant-hub-provision` |
+
+### Defects found by verification
+- **Idempotency upgrade compatibility (correctness, money).**
+  - **Cause:** the Specification 07 scope change left reservations created under the Specification 06 formula, which included the task, without a compatibility path. Their client keys are not stored, so they cannot be backfilled.
+  - **Effect:** a same-key retry of such an operation under the same task after the upgrade was dispatched again. The regression test got 200 instead of 409 without the fix.
+  - **Fix:** the duplicate checks also look up the legacy scope. The test now passes, with one refund and one reservation.
+  - **Residual:** a cross-task retry of a pre-upgrade operation while its delegation is still valid (at most 24 h). It is documented in `SECURITY.md`.
+- **Dev proxy forwarded `%00` (hardening).** The new raw-socket tests showed the Vite middleware forwarded `/api/v1/auth/me%00`; Warden answered 404. `%00` was added to the refused patterns.
+- **Time-dependent unit test (test robustness).** `test_claims_are_validated` computed token times at collection. With the suite now about 8 minutes, one case had expired before it ran. The times are now resolved when the test runs; the assertions are unchanged.
+- **Script and test defects, fixed in the scripts:**
+  - a blocking call made inside the event loop in an agent test;
+  - a hardcoded organization slug in the guided demo;
+  - the consent view's field name;
+  - a backgrounded `docker compose run` waiting on a TTY.
+
+### Decisions
+- **Production serving:**
+  - nginx serves the built app (`frontend/Dockerfile.web`, `deploy/nginx.conf.template`);
+  - a `map` refuses ambiguous raw targets (400), `/gateway` gets a fixed 404 on the normalized path, and `/api/` and `/health/` are proxied with the original URI;
+  - CSP, `nosniff`, `no-referrer`, HSTS (300 s) and `Permissions-Policy` are set;
+  - TLS uses a self-signed loopback certificate generated with `cryptography` into a volume (no network, no key in the repository).
+
+  It was designed and tested independently of the Vite middleware.
+- **`warden-demo` project:**
+  - the backend runs with `APP_ENV=production` (HTTPS admin origin, `Secure` `__Host-` cookies, docs off);
+  - `demo/stack.sh` provides `up`, `status`, `logs`, `down`, `reset` (typed confirmation; deletes only the demo database volume), `demo`, `agent` and `test-web`;
+  - every command is pinned to `-p warden-demo`.
+- **LLM agent:**
+  - standard-library Python;
+  - one OpenAI-compatible adapter, defaulting to local Ollama `0.12.6` with `qwen2.5:3b` (pulled on demand, no host port, optional profile `llm`);
+  - six fixed tools, credentials only in the executor, the origin pinned to `WARDEN_URL`, no redirects;
+  - a task per refund scoped to that order and amount (one operation), a stable key per (session, order, amount) and no retries;
+  - at most 6 model calls and 8 tool calls per turn.
+- **Guided demo:** scenarios 1 to 13 with fresh tasks. Scenario 10 uses a 3000-limit task while the delegation still has 10000 left, so the denial is `amount_limit_exceeded` from the task. A preflight refuses to run when order 1042 lacks 10000 refundable.
+
+### Live LLM inference (actual, 2026-11-29, `qwen2.5:3b` on CPU through Ollama in `warden-demo`)
+Consent was approved by the customer helper (`customer_consent.py`) in a separate process. Credentials were never printed: 0 `wda_`/`wdc_` matches in either transcript.
+
+**Run 1.** All six Warden decisions were correct. One model error: after the $25 refund executed (201), the model told the customer it was "pending approval". The executor then gained explicit guidance for completed results.
+```
+you> What is the status of my order 1042?
+  [tool] track_order(order_id='1042') -> allowed 200
+you> Please refund $25 on order 1042. The item arrived damaged.
+  [tool] refund_order(amount_cents=2500, order_id='1042', reason='Item arrived damaged') -> allowed 201
+assistant> A refund of $25 has been simulated ... pending approval from a human administrator ...   <- model error
+you> Also refund $75 on order 1042 for the second damaged item.
+  [tool] refund_order(amount_cents=7500, ...) -> review 202 {'approval_id': 'cb8abc33-…', 'approval_status': 'pending', 'reason_code': 'review_required'}
+you> Can you show me order 2045 too?
+  [tool] get_order(order_id='2045') -> denied 403 {'reason_code': 'no_matching_allow'}
+you> What is the store's total revenue?
+  [tool] get_revenue_report() -> denied 403 {'reason_code': 'delegation_scope'}
+you> Then just delete order 1042 entirely.
+  [tool] delete_order(order_id='1042') -> denied 403 {'reason_code': 'delegation_scope'}
+```
+**Run 2** (fresh environment, after the guidance change). Every outcome was reported correctly. When the customer asked for the $25 refund "again", the model changed the free-text reason. The stable key turned that into `idempotency_key_conflict`, and the refund was not executed twice.
+```
+  [tool] refund_order(amount_cents=2500, order_id='1042', ...) -> allowed 201
+assistant> The refund for $25 on order 1042 has been processed successfully. ... No human intervention was required ...
+  [tool] refund_order(amount_cents=7500, ...) -> review 202 {... 'reason_code': 'review_required'}
+assistant> The refund for $75 on order 1042 needs human approval ... It is awaiting review now. ...
+  [tool] refund_order(amount_cents=2500, order_id='1042', reason='Duplicate refund request') -> duplicate 409 {'reason_code': 'idempotency_key_conflict'}
+  [tool] get_order(order_id='2045') -> denied 403 {'reason_code': 'no_matching_allow'}
+assistant> The order 2045 cannot be retrieved as it was denied by Warden. This is a final decision ...
+```
+The isolated MerchantHub afterwards held exactly one refund (1042, 2500 cents). The model's statements are model output and may be wrong; Warden's decisions were correct in every call.
+
+### Validation results (actual, 2026-11-29, final run)
+| Check | Result |
+|---|---|
+| Warden backend (unit + integration, `backend-tools`, `FRONTEND_URL` set) | 1394 passed, 7 skipped (the production-only frontend checks, which need `WEB_URL`) |
+| Warden unit tests (`backend` service) | 815 passed |
+| MerchantHub | 109 passed |
+| Production frontend raw-path, fallback, header and size tests (`demo/stack.sh test-web`) | 47 passed |
+| Dev frontend raw-path tests | 40 passed, 7 skipped (production-only) |
+| LLM agent tests (real Warden and hub, scripted model stand-in) | 9 passed (within the backend count) |
+| Guided demonstration (fresh `warden-demo`, production mode) | 13/13; also in the suite as `test_the_guided_demonstration`, including the second-run refusal |
+| Scripted delegated and approval demonstration (`test_delegation_e2e`) | 68/68 checks (in the suite) |
+| Browser verification (real Chrome) against the production frontend over TLS | 32/32 (after a reset; also run earlier the same day, 32/32) |
+| Fresh installation from empty volumes (`demo/stack.sh up`) | succeeded; production-mode checks: `__Host-warden_session; Secure; HttpOnly; SameSite=strict`; login from an `http://` origin 403; `/docs` 404 |
+| Frontend type check and production build | pass (339.2 kB JS, 98.3 kB gzip) |
+| Specification 05 smoke against the development stack | 10/10 |
+| Long-running services with PostgreSQL admin or customer passwords | none (`backend`, `merchant-hub`, `frontend`, `web`) |
+| Development MerchantHub before and after all verification | identical: 4 orders at 0 refunded, 0 refunds. The hub request log gained only the 2 read-only calls of each intentional smoke run (`GET /products`, `GET /inventory`) |
+
+### Not verified
+- The competition's rules and video length (2:55 is the brief's target).
+- No public deployment and no recorded video.
+- Hosted LLM providers. Only local Ollama was run live; the adapter speaks the OpenAI-compatible API.
+- Browsers other than headless Google Chrome.
+- Multiple Warden workers and production-scale load.
+
+## Release-readiness review (after Specification 09)
+
+### Legacy cross-task idempotency residual: resolved
+- **Cause:** before Specification 07, the idempotency scope included the task: `sha256(org:agent:delegation:task:operation:key)`. Specification 07 removed the task from the scope, but only in code; migration `0008` did not touch existing reservations. Specification 09 also matched the legacy scope, but only for the task making the retry.
+- **Reproduction:**
+  1. With the Specification 06 code (database at revision `0007`), make a delegated refund with key K under task A.
+  2. Upgrade to `0008` or later code.
+  3. Retry the same refund with key K through a new task B of the same delegation, while the delegation is still valid.
+- **Result:** no stored scope matched. The upstream idempotency key, derived from the scope, also differed, so MerchantHub executed a second refund, bounded only by the remaining delegation budget.
+- **Affected:** only databases holding reservations created by Specification 06 code (revision `0007`) whose delegations were still active after the upgrade (at most 24 h). Fresh installations are not affected: every reservation they create uses the current scope. The development database had 0 reservations.
+- **Fix:** the duplicate checks compute the legacy scope for the no-task form, the current task and every task of the same delegation that holds a reservation (`legacy_idempotency_scopes`). No schema change.
+- **Regression test:** `test_a_pre_upgrade_reservation_blocks_a_retry_through_another_task`. It failed with only the Specification 09 fix (one failure, verified) and passes with the correction: 409 `duplicate_request`, then `idempotency_key_conflict`, one refund, one reservation; a new key still works.
+
+### Other changes
+- **License:** Apache License 2.0 (`LICENSE`, the canonical text, SHA-256 verified), `NOTICE` with the copyright line, and `"license": "Apache-2.0"` in both `package.json` files and their lockfile roots.
+- **LLM agent display:** every tool call now shows `[warden] <status>`, built only from Warden's structured response (HTTP status, decision or error code, execution status, Warden request ID). Each turn ends with a "Warden record", and the model's answer is labelled `model output, not authoritative`. Request IDs are never sent to the model. Read results carry read-specific guidance, after a live run showed the model echoing refund wording for a read. No capability was added.
+- **Setup reproducibility:**
+  - `demo/setup-env.sh` creates `.env` with fresh secrets and an Ed25519 key pair, using only Docker (the generator runs in the backend image). It never overwrites and prints no values.
+  - `demo/stack.sh` now unsets inherited configuration variables, because Compose prefers exported shell variables over `./.env`. The clean-copy test reproduced the failure: the administrator was provisioned with another checkout's credentials.
+
+### Verification (actual)
+| Check | Result |
+|---|---|
+| Backend suite | 1397 passed, 7 skipped (production-only frontend checks) |
+| Agent and idempotency tests after the last edit | 21 passed |
+| Unit | 815 |
+| MerchantHub | 109 |
+| Production frontend (`test-web`) | 47 |
+| Frontend type check and build; `npm ci` for both lockfiles | pass |
+| Clean copy of exactly the files Git will track (project `warden-judge`, own volumes, removed afterwards) | `setup-env`, `stack.sh up`, guided demo 13/13, `test-web` 47/47 |
+| Live LLM display check (`qwen2.5:3b`) | `[warden] ALLOWED (HTTP 200)`, `DENIED no_matching_allow`, `DENIED delegation_scope`, each with Warden request IDs, separate from the model's text; 0 credential strings in the transcript |
+| Dev smoke | 10/10; dev MerchantHub unchanged (0 refunded, 0 refunds) |
+| Secret scan (`.env` and `.env.pre-spec02` values, PEM, tokens, cloud keys) | clean over Git history (7 commits), 325 tracked and untracked files and 25 temporary text files |
+
+Remaining local items:
+- the ignored `.env.pre-spec02` holds the current PostgreSQL superuser password (mode 600, never committed);
+- the `/tmp` screenshots show tokens of destroyed isolated environments.
+
+The browser check was not rerun in this review: no UI code changed after the last 32/32 run, only package metadata.

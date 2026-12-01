@@ -70,7 +70,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Waypoints className="ml-auto h-3.5 w-3.5 text-zinc-600" aria-hidden />
         </div>
         {nav}
-        <div className="mt-auto border-t border-zinc-800 p-3 text-xs text-zinc-500">Authorization gateway for AI agents. Development build.</div>
+        <div className="mt-auto border-t border-zinc-800 p-3 text-xs text-zinc-500">Authorization gateway for AI agents. {import.meta.env.PROD ? "Local evaluation build" : "Development build"}; not production ready.</div>
       </aside>
       {open && (
         <div className="fixed inset-0 z-40 bg-black/70 md:hidden" onClick={() => setOpen(false)}>

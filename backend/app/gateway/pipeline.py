@@ -31,7 +31,7 @@ from app.gateway.rawpath import GatewayPathError, parse_gateway_path
 from app.gateway.reasons import EXPLANATIONS, external_explanation, external_reason, is_early_final
 from app.delegation.identity_client import IdentityUnavailable
 from app.gateway.delegated import (
-    Authority, Control, budget_problem, idempotency_scope, load_authority, load_control, request_hash,
+    Authority, Control, budget_problem, idempotency_scope, legacy_idempotency_scopes, load_authority, load_control, request_hash,
 )
 from app.gateway.recorder import PersistenceFailure, RequestRecorder, ReservationRefused, ReservationRequest
 from app.delegation.models import BudgetReservation
@@ -496,7 +496,16 @@ class GatewayPipeline:
         scope = idempotency_scope(principal, authority, route.endpoint.operation_id, validated.client_idempotency_key)
         digest = request_hash(route.endpoint.operation_id, validated.path_params, validated.body)
         async with self._factory() as session:
-            existing = await session.scalar(select(BudgetReservation).where(BudgetReservation.idempotency_scope == scope))
+            # Pre-Specification 07 reservations of this delegation carry task-inclusive scopes (one per task).
+            # Legacy rows are never created any more, so this set, computed here, is complete for the locked re-check.
+            reserved_tasks = (await session.scalars(select(BudgetReservation.task_grant_id).distinct().where(
+                BudgetReservation.organization_id == principal.organization_id,
+                BudgetReservation.delegation_id == authority.delegation_id,
+                BudgetReservation.task_grant_id.is_not(None)))).all()
+            legacy = legacy_idempotency_scopes(principal, authority, route.endpoint.operation_id, validated.client_idempotency_key,
+                                               reserved_tasks)
+            existing = await session.scalar(select(BudgetReservation).where(BudgetReservation.idempotency_scope.in_((scope, *legacy)))
+                                            .order_by(BudgetReservation.created_at).limit(1))
         if existing is not None:
             raise Reject("duplicate_request" if existing.request_hash == digest else "idempotency_key_conflict", "idempotency")
         problem = budget_problem(amount, authority.delegation_budget, needs_operations=False)
@@ -504,7 +513,7 @@ class GatewayPipeline:
             problem = budget_problem(amount, authority.task_budget, needs_operations=True)
         if problem is not None:
             await self._enforce(recorder, _system_decision(problem))
-        return ReservationRequest(authority.delegation_id, authority.task_grant_id, amount, scope, digest)
+        return ReservationRequest(authority.delegation_id, authority.task_grant_id, amount, scope, digest, legacy)
 
     def _parse_path(self, request: Request) -> tuple[str, str]:
         try:

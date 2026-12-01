@@ -9,10 +9,10 @@ const gatewayOrigin = process.env.GATEWAY_PUBLIC_ORIGIN ?? "http://127.0.0.1:800
 
 /** The gateway is served on the backend origin only. Vite's proxy resolves dot segments (including %2e%2e) before
  * Warden could validate the raw path, so this middleware runs before the proxy and:
- * 1. refuses any raw path with dot segments, encoded dots, slashes or backslashes (never forwarded), so that
+ * 1. refuses any raw path with dot segments, encoded dots, slashes, backslashes or NUL (never forwarded), so that
  *    `/api/../gateway/...` cannot be normalized into a gateway request by the proxy;
  * 2. answers every path that resolves to /gateway with a fixed 404 pointing to the backend origin. */
-const AMBIGUOUS = /(^|\/)\.{1,2}(\/|$)|%2e|%2f|%5c|\\/i;
+const AMBIGUOUS = /(^|\/)\.{1,2}(\/|$)|%2e|%2f|%5c|%00|\\/i;
 
 function json(res: import("node:http").ServerResponse, status: number, error: Record<string, string>) {
   res.statusCode = status;

@@ -1,0 +1,9 @@
+Warden
+Copyright 2026 Jeel Patel
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Warden does not vendor third-party source code. Its dependencies (Python packages listed in
+backend/requirements*.txt and demo/merchant_hub/requirements*.txt, npm packages locked in
+frontend/package-lock.json and demo/browser/package-lock.json, and container base images) are installed
+by their package managers and remain under their own licenses.

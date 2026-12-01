@@ -78,9 +78,10 @@ def test_algorithm_confusion_is_rejected(verifier):
     "over,expected",
     [
         ({"iss": "evil-issuer"}, "issuer"), ({"aud": "someone-else"}, "audience"), ({"aud": ["warden", "x"]}, None),
-        ({"exp": int(time.time()) - 120, "iat": int(time.time()) - 150}, "expired"),
-        ({"iat": int(time.time()) + 300, "exp": int(time.time()) + 360}, "lifetime"),
-        ({"exp": int(time.time()) + 600}, "lifetime"),
+        # Times are offsets resolved when the test runs, not at collection (the suite runs for several minutes).
+        ({"exp": -120, "iat": -150, "relative": True}, "expired"),
+        ({"iat": 300, "exp": 360, "relative": True}, "lifetime"),
+        ({"exp": 600, "relative": True}, "lifetime"),
         ({"jti": ...}, "signature_or_claims"), ({"sub": ...}, "signature_or_claims"), ({"exp": ...}, "signature_or_claims"),
         ({"iat": ...}, "signature_or_claims"), ({"iss": ...}, "signature_or_claims"), ({"aud": ...}, "signature_or_claims"),
         ({"sub": "Customer 1"}, "subject_or_jti"), ({"sub": "../x"}, "subject_or_jti"), ({"jti": "short"}, "subject_or_jti"),
@@ -89,6 +90,9 @@ def test_algorithm_confusion_is_rejected(verifier):
     ],
 )
 def test_claims_are_validated(verifier, over, expected):
+    if over.get("relative"):
+        now = int(time.time())
+        over = {k: now + v for k, v in over.items() if k != "relative"}
     token = sign(claims(**over))
     if expected is None:
         assert check(verifier, token).subject == "customer_001"

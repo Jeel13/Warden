@@ -44,7 +44,7 @@ export function LoginPage({ onSignIn, expired }: { onSignIn: (username: string, 
         </Field>
         {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
         <Button type="submit" variant="primary" disabled={busy} className="w-full justify-center">{busy ? "Signing in…" : "Sign in"}</Button>
-        <p className="text-xs text-zinc-500">Development build. Not production ready.</p>
+        <p className="text-xs text-zinc-500">{import.meta.env.PROD ? "Local evaluation build" : "Development build"}. Not production ready.</p>
       </form>
     </div>
   );

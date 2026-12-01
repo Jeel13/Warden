@@ -1,0 +1,52 @@
+# Isolated demonstration and evaluation project (Specification 09). Use ONLY through demo/stack.sh, which pins
+#   docker compose -p warden-demo -f docker-compose.yml -f docker-compose.demo.yml
+# It has its own volumes, runs the backend in production mode and serves the production-built frontend over
+# TLS on loopback. The development project (warden) is not touched. Not a public deployment.
+x-demo-backend-env: &demo-backend-env
+  APP_ENV: production
+  DOCS_ENABLED: "false"
+  ADMIN_ALLOWED_ORIGINS: https://127.0.0.1:28443
+  CONSENT_URL_BASE: https://127.0.0.1:28443/consent/
+services:
+  backend:
+    environment: *demo-backend-env
+    ports: !override
+      - "127.0.0.1:28000:8000"   # agents and the gateway (backend origin)
+  backend-tools:
+    environment: *demo-backend-env
+  admin-provision:
+    environment: *demo-backend-env
+  frontend:
+    profiles: [dev-only]          # the Vite dev server is not part of this project
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.web
+    environment:
+      GATEWAY_PUBLIC_ORIGIN: http://127.0.0.1:28000
+    volumes:
+      - frontend-tls:/etc/nginx/tls:ro
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:28443:443"
+    networks: [private]
+  tls-provision:
+    profiles: [tools]
+    build: ./backend
+    command: ["python", "/deploy/make_cert.py", "/tls"]
+    user: "0"                     # writes the key into the root-owned volume (mode 0600); no network
+    volumes:
+      - frontend-tls:/tls
+      - ./frontend/deploy:/deploy:ro
+    network_mode: none
+  # Optional local model runtime for the LLM-powered Shopping Assistant. Private (no host port).
+  ollama:
+    profiles: [llm]
+    image: ollama/ollama:0.12.6
+    volumes:
+      - ollama-models:/root/.ollama
+    networks: [private]
+volumes:
+  frontend-tls:
+  ollama-models:
